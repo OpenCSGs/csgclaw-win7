@@ -5,6 +5,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub(crate) enum UnifiedExecError {
+    #[error("command cancelled")]
+    Cancelled,
     #[error("Failed to create unified exec process: {message}")]
     CreateProcess { message: String },
     #[error("Unified exec process failed: {message}")]
@@ -12,6 +14,8 @@ pub(crate) enum UnifiedExecError {
     // The model is trained on `session_id`, but internally we track a `process_id`.
     #[error("Unknown process id {process_id}")]
     UnknownProcessId { process_id: i32 },
+    #[error("stdin approval failed: {0:?}")]
+    StdinApproval(crate::tools::sandboxing::ToolError),
     #[error("failed to write to stdin")]
     WriteToStdin,
     #[error(

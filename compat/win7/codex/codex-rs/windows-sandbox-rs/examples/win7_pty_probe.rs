@@ -34,7 +34,7 @@ fn main() -> anyhow::Result<()> {
             unsafe { GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut mode) } != 0,
             "stdin is not a real Windows console"
         );
-        let mut token = 0;
+        let mut token = std::ptr::null_mut();
         anyhow::ensure!(
             unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } != 0,
             "query child token"
@@ -177,7 +177,6 @@ async fn launch(
         &[],
         /*tty*/ true,
         /*stdin_open*/ true,
-        /*use_private_desktop*/ true,
     )
     .await?;
     Ok((spawned, outside))
@@ -299,7 +298,7 @@ async fn run() -> anyhow::Result<()> {
         let mut handles = Vec::new();
         for pid in pids {
             let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-            anyhow::ensure!(handle != 0, "open console process {pid}");
+            anyhow::ensure!(!handle.is_null(), "open console process {pid}");
             let handle = unsafe { OwnedHandle::from_raw_handle(handle as _) };
             anyhow::ensure!(
                 unsafe { WaitForSingleObject(handle.as_raw_handle() as _, 0) } == 258,

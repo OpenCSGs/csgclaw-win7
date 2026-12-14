@@ -72,6 +72,7 @@ async fn rejects_oversized_identifiers_and_subscription_filters() {
             outcome: Some(proto::complete_tool_call_request::Outcome::Succeeded(
                 proto::ToolCallSucceeded {
                     output_json: b"null".to_vec(),
+                    ..Default::default()
                 },
             )),
         }))
@@ -94,6 +95,7 @@ async fn rejects_oversized_identifiers_and_subscription_filters() {
     );
     assert_invalid(
         host.subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: vec![proto::ToolName {
                 name: oversized_id,
@@ -104,6 +106,7 @@ async fn rejects_oversized_identifiers_and_subscription_filters() {
     );
     assert_invalid(
         host.subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: vec![
                 proto::ToolName {
@@ -139,6 +142,7 @@ async fn dropping_execution_before_admission_releases_its_reservation() {
             execution_id,
             "cell".to_string(),
             host.state.cell_permit().expect("reserve cell permit"),
+            /*traceparent*/ None,
         )
         .expect_err("abandoned execution must not admit a runtime cell");
     assert_eq!(error.code(), Code::Cancelled);
@@ -254,6 +258,7 @@ async fn session_closure_cancels_pending_termination() {
     let termination = host.terminate(Request::new(proto::TerminateRequest {
         session_id,
         cell_id,
+        max_output_tokens: None,
     }));
     tokio::pin!(termination);
     assert!(termination.as_mut().now_or_never().is_none());
@@ -272,6 +277,7 @@ async fn oversized_encoded_tool_invocation_fails_without_closing_its_session() {
     let (session_id, _events) = open_session(&host).await;
     let mut subscription = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: Vec::new(),
         }))
@@ -331,6 +337,7 @@ async fn unmatched_tool_subscription_fails_without_closing_its_session() {
     let (session_id, _events) = open_session(&host).await;
     let _unrelated = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: vec![proto::ToolName {
                 name: "other".to_string(),
@@ -372,6 +379,7 @@ async fn unmatched_tool_subscription_fails_without_closing_its_session() {
 
     let mut matching = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id,
             tool_names: vec![proto::ToolName {
                 name: "echo".to_string(),
@@ -405,6 +413,7 @@ async fn missing_selected_subscription_retries_another_matching_subscription() {
     let (session_id, _events) = open_session(&host).await;
     let mut first = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: Vec::new(),
         }))
@@ -413,6 +422,7 @@ async fn missing_selected_subscription_retries_another_matching_subscription() {
         .into_inner();
     let mut second = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: Vec::new(),
         }))
@@ -494,6 +504,7 @@ async fn saturated_subscription_does_not_block_independently_filtered_tools() {
     let (session_id, _events) = open_session(&host).await;
     let mut slow = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: vec![proto::ToolName {
                 name: "slow".to_string(),
@@ -505,6 +516,7 @@ async fn saturated_subscription_does_not_block_independently_filtered_tools() {
         .into_inner();
     let mut fast = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: vec![proto::ToolName {
                 name: "fast".to_string(),
@@ -600,6 +612,7 @@ async fn dropping_subscriptions_only_retires_sessions_with_unread_calls() {
     let (session_id, _events) = open_session(&host).await;
     let idle = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: Vec::new(),
         }))
@@ -620,6 +633,7 @@ async fn dropping_subscriptions_only_retires_sessions_with_unread_calls() {
 
     let first = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: Vec::new(),
         }))
@@ -628,6 +642,7 @@ async fn dropping_subscriptions_only_retires_sessions_with_unread_calls() {
         .into_inner();
     let mut second = host
         .subscribe_to_tool_calls(Request::new(proto::SubscribeToToolCallsRequest {
+            heartbeat_interval_s: 0,
             session_id: session_id.clone(),
             tool_names: Vec::new(),
         }))

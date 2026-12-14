@@ -1,11 +1,11 @@
 # Win7 Codex 维护分支
 
-本分支基于上游 `rust-v0.149.1`，使用 Rust 1.95.0 的 `x86_64-win7-windows-msvc` 目标重新构建标准库。
+本分支基于上游 `rust-v0.177.4`，使用 Rust 1.99.1 的 `x86_64-win7-windows-msvc` 目标重新构建标准库。
 Go 服务使用 CSGClaw 仓库中的 Win7 兼容 Go 工具链构建。
 
 ## 兼容实现
 
-`imports.c` 为六个可选 Windows API 提供动态解析和兼容返回值。
+`imports.c` 为可选 Windows API 提供动态解析和兼容返回值。
 Windows 7 SP1 需要 KB3063858 或包含相同安全加载功能的后续更新。
 不存在的 ConPTY 和 WinRT 能力返回不支持，不伪造成功。
 
@@ -37,9 +37,9 @@ app-server 被关闭或终止后，系统关闭其句柄并回收剩余后台任
 
 ## 本机构建
 
-需要 Rust 1.95.0 的 rust-src、cargo-xwin 0.23.1、Homebrew LLVM 和 LLD，以及 cargo-xwin 下载的 Windows SDK。
+需要 Rust 1.99.1 的 rust-src、cargo-xwin 0.23.1、Homebrew LLVM 和 LLD，以及 cargo-xwin 下载的 Windows SDK。
 WinPTY 构建需要 Python 3.12 或更高版本。
-首次准备应运行 `rustup component add rust-src --toolchain 1.95.0`。
+首次准备应运行 `rustup component add rust-src --toolchain 1.99.1`。
 若 windows_x86_64_msvc 0.48.5 的导入库搜索失败，LIB 需包含 Cargo registry 中该包的 lib 目录。
 
 ```sh
@@ -76,6 +76,14 @@ macOS 全仓测试可运行 `python3 compat/win7/test-macos.py`。
 它支持透传 nextest 参数，例如 `--test-threads 4`。
 V8 依赖须按仓库 setup-rusty-v8 工作流准备匹配的归档与绑定文件。
 测试 fixture 对 release 版本号、macOS 临时目录和本机已安装 Codex 路径作了确定性处理，不改变生产运行行为。
+
+## 共享进程和命令归属
+
+Win7 用运行时写入的 CODEX_THREAD_ID 标识命令归属。
+同一线程的后台任务可以跨回合保留，最后一个订阅者离开或线程销毁时释放该线程的命令 Job。
+其他线程仍保留自己的 Job，整个 app-server 退出时由系统关闭剩余句柄。
+没有线程归属的辅助进程仍由 app-server 统一回收。
+不支持包身份的系统返回无包身份，不能推导权限 SID 的系统返回不支持。
 
 ## 当前边界
 

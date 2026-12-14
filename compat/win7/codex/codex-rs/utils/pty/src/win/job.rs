@@ -1,14 +1,24 @@
 use filedescriptor::OwnedHandle;
+use std::collections::HashMap;
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::OwnedHandle as ProcessHandle;
 use std::os::windows::io::RawHandle;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
+use std::time::Duration;
+use std::time::Instant;
 use tokio::process::Child;
 use tokio::process::Command;
 use winapi::shared::ntdef::NT_SUCCESS;
 use winapi::shared::ntdef::NTSTATUS;
+use winapi::shared::winerror::ERROR_INVALID_PARAMETER;
+use winapi::shared::winerror::ERROR_MORE_DATA;
+use winapi::shared::winerror::WAIT_TIMEOUT;
+use winapi::um::jobapi::IsProcessInJob;
 use winapi::um::jobapi2::AssignProcessToJobObject;
 use winapi::um::jobapi2::CreateJobObjectW;
 use winapi::um::jobapi2::QueryInformationJobObject;
@@ -16,18 +26,25 @@ use winapi::um::jobapi2::SetInformationJobObject;
 use winapi::um::jobapi2::TerminateJobObject;
 use winapi::um::processthreadsapi::OpenProcess;
 use winapi::um::processthreadsapi::TerminateProcess;
+use winapi::um::synchapi::WaitForSingleObject;
 use winapi::um::winbase::CREATE_BREAKAWAY_FROM_JOB;
+use winapi::um::winbase::CREATE_NO_WINDOW;
 use winapi::um::winbase::CREATE_SUSPENDED;
+use winapi::um::winbase::WAIT_OBJECT_0;
 use winapi::um::winnt::HANDLE;
 use winapi::um::winnt::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 use winapi::um::winnt::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 use winapi::um::winnt::JOBOBJECT_BASIC_ACCOUNTING_INFORMATION;
+use winapi::um::winnt::JOBOBJECT_BASIC_PROCESS_ID_LIST;
 use winapi::um::winnt::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
 use winapi::um::winnt::JobObjectBasicAccountingInformation;
+use winapi::um::winnt::JobObjectBasicProcessIdList;
 use winapi::um::winnt::JobObjectExtendedLimitInformation;
+use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
 use winapi::um::winnt::PROCESS_SET_QUOTA;
 use winapi::um::winnt::PROCESS_SUSPEND_RESUME;
 use winapi::um::winnt::PROCESS_TERMINATE;
+use winapi::um::winnt::SYNCHRONIZE;
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -42,7 +59,18 @@ pub fn legacy_windows_jobs() -> bool {
 // A normally exited shell may leave a background server running. Keep its job
 // owned by this app-server on Win7, so app-server termination still kills it.
 // Reap completed jobs whenever a new background job is retained.
-static BACKGROUND_JOBS: OnceLock<Mutex<Vec<OwnedHandle>>> = OnceLock::new();
+type RetainedJobs = Mutex<Vec<OwnedHandle>>;
+static BACKGROUND_JOBS: OnceLock<Mutex<HashMap<String, Arc<RetainedJobs>>>> = OnceLock::new();
+
+fn thread_jobs(thread: &str) -> io::Result<Arc<RetainedJobs>> {
+    Ok(BACKGROUND_JOBS
+        .get_or_init(Mutex::default)
+        .lock()
+        .map_err(|_| io::Error::other("background job registry poisoned"))?
+        .entry(thread.to_owned())
+        .or_default()
+        .clone())
+}
 
 /// Owns a Windows Job Object used to terminate a spawned process tree.
 #[derive(Debug)]
@@ -51,6 +79,22 @@ pub struct JobObject {
     // A mutex makes the state check, Job Object API call, and state update
     // atomic with respect to concurrent preserve and terminate requests.
     preserve_descendants: Mutex<bool>,
+    // Bind at launch. A delayed exit must not transfer ownership into a
+    // subsequent resume of the same thread after its last client left.
+    owner: Option<Weak<RetainedJobs>>,
+}
+
+// A failed restart must still stop any remaining members.
+struct TerminateOnDrop<'a>(Option<&'a JobObject>);
+
+impl Drop for TerminateOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(job) = self.0
+            && let Err(error) = job.terminate()
+        {
+            log::warn!("Failed to terminate Windows job after an interrupted restart: {error}");
+        }
+    }
 }
 
 impl JobObject {
@@ -70,6 +114,7 @@ impl JobObject {
         Ok(Self {
             handle,
             preserve_descendants: Mutex::new(false),
+            owner: None,
         })
     }
 
@@ -80,20 +125,49 @@ impl JobObject {
         Ok(job)
     }
 
+    /// CODEX_THREAD_ID is set by the runtime after applying the shell policy.
+    pub fn for_command(env: &HashMap<String, String>) -> io::Result<Self> {
+        let mut job = Self::create_without_breakaway()?;
+        if legacy_windows_jobs()
+            && let Some(thread) = env.get("CODEX_THREAD_ID").filter(|id| !id.is_empty())
+        {
+            job.owner = Some(Arc::downgrade(&thread_jobs(thread)?));
+        }
+        Ok(job)
+    }
+
+    /// Release only this thread's Win7 background jobs. Kill-on-close is
+    /// retained for the app-server crash path and for non-thread helpers.
+    pub fn release_thread(thread: &str) {
+        if !thread.is_empty()
+            && let Some(registry) = BACKGROUND_JOBS.get()
+        {
+            let jobs = registry
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(thread);
+            drop(jobs);
+        }
+    }
+
     /// Captures an owned process handle before its numeric identifier can be reused.
-    pub fn open_process_handle(process_id: u32) -> io::Result<std::os::windows::io::OwnedHandle> {
+    pub fn open_process_handle(process_id: u32) -> io::Result<ProcessHandle> {
+        Self::open_process(process_id, PROCESS_TERMINATE)
+    }
+
+    fn open_process(process_id: u32, access: u32) -> io::Result<ProcessHandle> {
         let handle = unsafe {
-            OpenProcess(PROCESS_TERMINATE, /*bInheritHandle*/ 0, process_id)
+            OpenProcess(access, /*bInheritHandle*/ 0, process_id)
         };
         if handle.is_null() {
             return Err(io::Error::last_os_error());
         }
 
-        Ok(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle.cast()) })
+        Ok(unsafe { ProcessHandle::from_raw_handle(handle.cast()) })
     }
 
     /// Terminates the exact process identified by a previously captured handle.
-    pub fn terminate_process_handle(handle: &std::os::windows::io::OwnedHandle) -> io::Result<()> {
+    pub fn terminate_process_handle(handle: &ProcessHandle) -> io::Result<()> {
         let terminated = unsafe {
             TerminateProcess(handle.as_raw_handle().cast(), /*uExitCode*/ 1)
         };
@@ -136,32 +210,30 @@ impl JobObject {
         }
     }
 
-    /// Prevents a child from running before it can be assigned to this job.
+    /// Prepares a background child to be assigned to this job before it runs.
+    ///
+    /// Replaces all creation flags with `CREATE_SUSPENDED | CREATE_NO_WINDOW`.
+    /// Interactive children that need to inherit a console require an explicit launch.
     pub fn prepare_suspended_spawn(&self, command: &mut Command) {
         let flags = if legacy_windows_jobs() {
             CREATE_SUSPENDED | CREATE_BREAKAWAY_FROM_JOB
         } else {
             CREATE_SUSPENDED
         };
-        command.creation_flags(flags).kill_on_drop(true);
+        command
+            .creation_flags(CREATE_NO_WINDOW | flags)
+            .kill_on_drop(true);
     }
 
-    /// Assigns and resumes a suspended child, returning whether assignment succeeded.
+    /// Assigns and resumes a suspended child, returning its handle if containment succeeded.
     ///
     /// Nested jobs can reject assignment. Such a child is resumed without
     /// containment so callers can preserve their existing compatibility fallback.
-    pub fn assign_and_resume_process(&self, process_id: u32) -> io::Result<bool> {
-        let process = unsafe {
-            OpenProcess(
-                PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME,
-                /*bInheritHandle*/ 0,
-                process_id,
-            )
-        };
-        if process.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let process = unsafe { OwnedHandle::from_raw_handle(process.cast()) };
+    pub fn assign_and_resume_process(&self, process_id: u32) -> io::Result<Option<ProcessHandle>> {
+        let process = Self::open_process(
+            process_id,
+            PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | SYNCHRONIZE,
+        )?;
         let assignment = self.assign_process(process.as_raw_handle());
 
         let status = unsafe { NtResumeProcess(process.as_raw_handle().cast()) };
@@ -175,25 +247,74 @@ impl JobObject {
         }
 
         match assignment {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(Some(process)),
             Err(error) => {
                 log::warn!(
                     "Windows process job assignment unavailable for pid {process_id}: {error}"
                 );
-                Ok(false)
+                Ok(None)
             }
         }
     }
 
-    /// Starts a process only after assigning it to this Job Object.
+    /// Starts a running background process and immediately attempts job assignment.
+    /// Unlike a suspended launch, a parent crash cannot strand it suspended.
+    pub fn spawn_running_background(command: &mut Command) -> io::Result<(Child, Option<Self>)> {
+        Self::spawn_running_background_with(command, Self::assign_process)
+    }
+
+    fn spawn_running_background_with(
+        command: &mut Command,
+        assign: impl FnOnce(&Self, RawHandle) -> io::Result<()>,
+    ) -> io::Result<(Child, Option<Self>)> {
+        let job = Self::create().ok();
+        let child = command
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true)
+            .spawn()?;
+        let job = job.filter(|job| {
+            child
+                .raw_handle()
+                .is_some_and(|handle| assign(job, handle).is_ok())
+        });
+        Ok((child, job))
+    }
+
+    /// Starts a console-free background process, falling back when containment is unavailable.
+    /// The returned job owns the contained process tree when assignment succeeds.
+    pub fn spawn_background(command: &mut Command) -> io::Result<(Child, Option<Self>)> {
+        Self::spawn_background_with_job(command, Self::create())
+    }
+
+    fn spawn_background_with_job(
+        command: &mut Command,
+        job: io::Result<Self>,
+    ) -> io::Result<(Child, Option<Self>)> {
+        match job.and_then(|job| job.spawn_contained(command).map(|child| (child, job))) {
+            Ok((child, job)) => Ok((child, Some(job))),
+            Err(_) => {
+                // Remove suspension before retrying, including after failed assignment.
+                command.creation_flags(CREATE_NO_WINDOW).kill_on_drop(true);
+                command.spawn().map(|child| (child, None))
+            }
+        }
+    }
+
+    /// Starts a background child without a console, assigning it to this job before it runs.
+    ///
+    /// Replaces existing creation flags as in [`Self::prepare_suspended_spawn`].
     pub fn spawn_contained(&self, command: &mut Command) -> io::Result<Child> {
         self.prepare_suspended_spawn(command);
         let child = command.spawn()?;
         let process_handle = child
             .raw_handle()
             .ok_or_else(|| io::Error::other("missing child process handle"))?;
-        self.assign_process(process_handle)?;
+        self.assign_and_resume_handle(process_handle)?;
+        Ok(child)
+    }
 
+    pub(crate) fn assign_and_resume_handle(&self, process_handle: RawHandle) -> io::Result<()> {
+        self.assign_process(process_handle)?;
         let status = unsafe { NtResumeProcess(process_handle.cast()) };
         if !NT_SUCCESS(status) {
             return Err(io::Error::other(format!(
@@ -201,7 +322,7 @@ impl JobObject {
             )));
         }
 
-        Ok(child)
+        Ok(())
     }
 
     /// Allows contained descendants to keep running after the root exits normally.
@@ -222,8 +343,17 @@ impl JobObject {
         }
 
         if legacy_windows_jobs() {
-            let mut jobs = BACKGROUND_JOBS
-                .get_or_init(|| Mutex::new(Vec::new()))
+            let group = match &self.owner {
+                Some(owner) => {
+                    let Some(group) = owner.upgrade() else {
+                        // The last subscriber left while this process was exiting.
+                        return Ok(());
+                    };
+                    group
+                }
+                None => thread_jobs("")?,
+            };
+            let mut jobs = group
                 .lock()
                 .map_err(|_| io::Error::other("background job registry poisoned"))?;
             jobs.retain(|handle| {
@@ -268,6 +398,113 @@ impl JobObject {
             Ok(())
         }
     }
+
+    /// Stops a root from [`Self::assign_and_resume_process`] and the remaining members of its job.
+    pub fn terminate_and_wait(&self, root: &ProcessHandle, grace: Duration) -> io::Result<()> {
+        let mut cleanup = TerminateOnDrop(Some(self));
+        let deadline = Instant::now() + grace;
+        Self::request_stop(root)?;
+        Self::wait_for_exit(root, deadline)?;
+        // TerminateJobObject can empty the job list before members release their handles.
+        // Stop by process handle, then rescan for children born during the previous pass.
+        let mut list = vec![0usize; 16];
+        let mut stopped = HashMap::new();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let pids = self.member_ids(&mut list)?;
+            if pids.iter().all(|pid| stopped.contains_key(pid)) {
+                self.terminate()?;
+                cleanup.0 = None;
+                return Ok(());
+            }
+            for &pid in pids {
+                if stopped.contains_key(&pid) {
+                    continue;
+                }
+                let member = match Self::open_process(
+                    pid as u32,
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                ) {
+                    Ok(member) => member,
+                    Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                // A listed PID can be reused before OpenProcess. Only signal confirmed job members.
+                let mut in_job = 0;
+                if unsafe {
+                    IsProcessInJob(
+                        member.as_raw_handle().cast(),
+                        self.handle.as_raw_handle().cast(),
+                        &mut in_job,
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if in_job != 0 {
+                    Self::request_stop(&member)?;
+                    stopped.insert(pid, member);
+                }
+            }
+            for member in stopped.values() {
+                Self::wait_for_exit(member, deadline)?;
+            }
+        }
+    }
+
+    fn member_ids<'a>(&self, list: &'a mut Vec<usize>) -> io::Result<&'a [usize]> {
+        const HEADER_WORDS: usize =
+            std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                / std::mem::size_of::<usize>();
+        loop {
+            let listed = unsafe {
+                QueryInformationJobObject(
+                    self.handle.as_raw_handle().cast(),
+                    JobObjectBasicProcessIdList,
+                    list.as_mut_ptr().cast(),
+                    u32::try_from(std::mem::size_of_val(list.as_slice()))
+                        .map_err(io::Error::other)?,
+                    std::ptr::null_mut(),
+                )
+            };
+            if listed != 0 {
+                let header = unsafe { &*list.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+                if header.NumberOfProcessIdsInList == header.NumberOfAssignedProcesses {
+                    return Ok(&list[HEADER_WORDS..][..header.NumberOfProcessIdsInList as usize]);
+                }
+            } else {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+                    return Err(error);
+                }
+            }
+            list.resize(list.len() * 2, 0);
+        }
+    }
+
+    fn request_stop(process: &ProcessHandle) -> io::Result<()> {
+        // Windows also returns access denied when the process has already exited. Its handle
+        // must still signal before a replacement can start.
+        match Self::terminate_process_handle(process) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+            result => result,
+        }
+    }
+
+    fn wait_for_exit(process: &ProcessHandle, deadline: Instant) -> io::Result<()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // The largest DWORD denotes INFINITE, so cap this bounded wait below it.
+        let millis = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+        match unsafe { WaitForSingleObject(process.as_raw_handle().cast(), millis) } {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 impl AsRawHandle for JobObject {
@@ -275,3 +512,7 @@ impl AsRawHandle for JobObject {
         self.handle.as_raw_handle()
     }
 }
+
+#[cfg(test)]
+#[path = "job_tests.rs"]
+mod tests;

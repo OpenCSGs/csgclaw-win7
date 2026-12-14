@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use codex_exec_server_protocol::JSONRPCError;
+use codex_exec_server_protocol::JSONRPCErrorError;
 use codex_exec_server_protocol::JSONRPCNotification;
 use codex_exec_server_protocol::JSONRPCRequest;
 use codex_exec_server_protocol::JSONRPCResponse;
@@ -95,19 +96,24 @@ impl RequestDispatcher {
 
     pub(super) async fn handle_malformed_message(&self, reason: String) -> RequestTaskResult {
         warn!("ignoring malformed exec-server message: {reason}");
-        if self
-            .outgoing_tx
-            .send(RpcServerOutboundMessage::Error {
-                request_id: RequestId::Integer(-1),
-                error: invalid_request(reason),
-            })
+        if !self
+            .send_error(RequestId::Integer(-1), invalid_request(reason))
             .await
-            .is_err()
         {
             return RequestTaskResult::ConnectionClosed;
         }
 
         RequestTaskResult::Completed
+    }
+
+    async fn send_error(&self, request_id: RequestId, error: JSONRPCErrorError) -> bool {
+        let mut disconnected = self.disconnected_rx.clone();
+        let message = RpcServerOutboundMessage::Error { request_id, error };
+        tokio::select! {
+            biased;
+            _ = disconnected.changed() => false,
+            result = self.outgoing_tx.send(message) => result.is_ok(),
+        }
     }
 
     pub(super) async fn handle_notification(
@@ -182,26 +188,35 @@ impl RequestDispatcher {
             self.telemetry
                 .request_queue_completed(method, queued_at.elapsed());
             request_span.record("otel.name", method);
-            if self
-                .outgoing_tx
-                .send(RpcServerOutboundMessage::Error {
-                    request_id: request.id,
-                    error: method_not_found(format!(
-                        "exec-server stub does not implement `{}` yet",
-                        request.method
-                    )),
-                })
-                .await
-                .is_err()
-            {
+            request_span.record(
+                "rpc.dispatch_offset_ns",
+                i64::try_from(queued_at.elapsed().as_nanos()).unwrap_or(i64::MAX),
+            );
+            let error = method_not_found(format!(
+                "exec-server stub does not implement `{}` yet",
+                request.method
+            ));
+            if !self.send_error(request.id, error).await {
                 request_span.record("result", "disconnected");
-                self.telemetry
-                    .request_completed(method, "disconnected", started_at.elapsed());
+                self.telemetry.request_completed(
+                    method,
+                    "disconnected",
+                    started_at.elapsed(),
+                    queued_at.elapsed(),
+                );
                 return RequestTaskResult::ConnectionClosed;
             }
+            request_span.record(
+                "rpc.response_enqueue_offset_ns",
+                i64::try_from(queued_at.elapsed().as_nanos()).unwrap_or(i64::MAX),
+            );
             request_span.record("result", "error");
-            self.telemetry
-                .request_completed(method, "error", started_at.elapsed());
+            self.telemetry.request_completed(
+                method,
+                "error",
+                started_at.elapsed(),
+                queued_at.elapsed(),
+            );
             return RequestTaskResult::Completed;
         };
 
@@ -213,6 +228,10 @@ impl RequestDispatcher {
         let mut disconnected_rx = self.disconnected_rx.clone();
         let telemetry = self.telemetry.clone();
         let task = async move {
+            request_span.record(
+                "rpc.dispatch_offset_ns",
+                i64::try_from(queued_at.elapsed().as_nanos()).unwrap_or(i64::MAX),
+            );
             telemetry.request_queue_completed(
                 method,
                 queued_at.elapsed().saturating_sub(route_setup_duration),
@@ -221,25 +240,44 @@ impl RequestDispatcher {
                 message = route.instrument(request_span.clone()) => message,
                 _ = disconnected_rx.changed() => {
                     request_span.record("result", "disconnected");
-                    telemetry.request_completed(method, "disconnected", started_at.elapsed());
+                    telemetry.request_completed(
+                        method,
+                        "disconnected",
+                        started_at.elapsed(),
+                        queued_at.elapsed(),
+                    );
                     return RequestTaskResult::ConnectionClosed;
                 }
             };
             let result = request_result(&message);
             let response_sent = match message {
-                Some(message) => tokio::select! {
-                    result = outgoing_tx.send(message) => result.is_ok(),
-                    _ = disconnected_rx.changed() => false,
-                },
+                Some(message) => {
+                    let response_sent = tokio::select! {
+                        result = outgoing_tx.send(message) => result.is_ok(),
+                        _ = disconnected_rx.changed() => false,
+                    };
+                    if response_sent {
+                        request_span.record(
+                            "rpc.response_enqueue_offset_ns",
+                            i64::try_from(queued_at.elapsed().as_nanos()).unwrap_or(i64::MAX),
+                        );
+                    }
+                    response_sent
+                }
                 None => true,
             };
             if !response_sent {
                 request_span.record("result", "disconnected");
-                telemetry.request_completed(method, "disconnected", started_at.elapsed());
+                telemetry.request_completed(
+                    method,
+                    "disconnected",
+                    started_at.elapsed(),
+                    queued_at.elapsed(),
+                );
                 return RequestTaskResult::ConnectionClosed;
             }
             request_span.record("result", result);
-            telemetry.request_completed(method, result, started_at.elapsed());
+            telemetry.request_completed(method, result, started_at.elapsed(), queued_at.elapsed());
             RequestTaskResult::Completed
         };
 

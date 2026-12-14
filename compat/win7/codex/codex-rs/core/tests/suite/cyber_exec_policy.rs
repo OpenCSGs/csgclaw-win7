@@ -3,9 +3,11 @@ use codex_core::TurnInputRequest;
 use codex_core::config::Config;
 use codex_core::config::Constrained;
 use codex_core::sandboxing::SandboxPermissions;
-use codex_features::Feature;
 use codex_protocol::config_types::ApprovalsReviewer;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::MODEL_SPECIALTY_CYBER;
+use codex_protocol::openai_models::ModelMessages;
+use codex_protocol::openai_models::PermissionMessages;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
@@ -21,7 +23,6 @@ use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::sse_completed;
 use core_test_support::responses::start_mock_server;
-use core_test_support::skip_if_host_windows;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_sandbox;
 use core_test_support::skip_if_wine_exec;
@@ -29,8 +30,6 @@ use core_test_support::submit_thread_settings;
 use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
-use core_test_support::zsh_fork::zsh_fork_runtime;
-use core_test_support::zsh_fork::zsh_fork_test_builder;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::fs;
@@ -40,33 +39,9 @@ const TEST_COMMAND: &str = "git version";
 const SAVED_PREFIX: &str = r#"["git", "version"]"#;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CommandTool {
-    ShellCommand,
-    UnifiedExec,
-}
-
-impl CommandTool {
-    fn configure(self, config: &mut Config) {
-        if self == Self::UnifiedExec {
-            config.use_experimental_unified_exec_tool = true;
-            config
-                .features
-                .enable(Feature::UnifiedExec)
-                .expect("enable unified exec");
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ModelSpecialty {
     Cyber,
     General,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ShellBackend {
-    Standard,
-    ZshFork,
 }
 
 fn configure_saved_prefix_and_guardian(config: &mut Config) {
@@ -80,30 +55,41 @@ fn configure_saved_prefix_and_guardian(config: &mut Config) {
     .expect("write saved command prefix rule");
     config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
     config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-    config
-        .set_legacy_sandbox_policy(SandboxPolicy::WorkspaceWrite {
+    config.workspace_roots_explicit = false;
+    let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+        &SandboxPolicy::WorkspaceWrite {
             writable_roots: vec![],
             network_access: false,
             exclude_tmpdir_env_var: true,
             exclude_slash_tmp: true,
-        })
-        .expect("set workspace sandbox policy");
+        },
+        config.cwd.as_path(),
+    );
+    config
+        .permissions
+        .can_set_permission_profile(&permission_profile)
+        .expect("set permission profile");
+    config
+        .permissions
+        .set_workspace_roots(vec![config.cwd.clone()]);
+    config
+        .permissions
+        .set_permission_profile(permission_profile)
+        .expect("set permission profile");
+    config.workspace_roots = config.permissions.workspace_roots().to_vec();
 }
 
-fn command_response(response_id: &str, call_id: &str, command_tool: CommandTool) -> Result<String> {
-    let (tool_name, command_key) = match command_tool {
-        CommandTool::ShellCommand => ("shell_command", "command"),
-        CommandTool::UnifiedExec => ("exec_command", "cmd"),
-    };
-    let mut args = json!({
+fn command_response(response_id: &str, call_id: &str) -> Result<String> {
+    let args = json!({
+        "cmd": TEST_COMMAND,
         "sandbox_permissions": SandboxPermissions::RequireEscalated,
         "justification": "Check whether a saved prefix bypasses Guardian.",
         "prefix_rule": ["git", "version"],
     });
-    args[command_key] = json!(TEST_COMMAND);
+
     Ok(sse(vec![
         ev_response_created(response_id),
-        ev_function_call(call_id, tool_name, &serde_json::to_string(&args)?),
+        ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
         ev_completed(response_id),
     ]))
 }
@@ -130,60 +116,34 @@ async fn submit_model_turn(test: &TestCodex, model: &str, prompt: &str) -> Resul
     test.submit_text_turn(prompt).await
 }
 
-#[test_case(CommandTool::ShellCommand, ModelSpecialty::Cyber, ShellBackend::Standard; "cyber shell command is reviewed")]
-#[test_case(CommandTool::UnifiedExec, ModelSpecialty::Cyber, ShellBackend::Standard; "cyber unified exec is reviewed")]
-#[test_case(CommandTool::ShellCommand, ModelSpecialty::Cyber, ShellBackend::ZshFork; "cyber zsh shell command is reviewed")]
-#[test_case(CommandTool::UnifiedExec, ModelSpecialty::Cyber, ShellBackend::ZshFork; "cyber zsh unified exec is reviewed")]
-#[test_case(CommandTool::ShellCommand, ModelSpecialty::General, ShellBackend::Standard; "general shell command keeps saved approval")]
-#[test_case(CommandTool::UnifiedExec, ModelSpecialty::General, ShellBackend::Standard; "general unified exec keeps saved approval")]
+#[test_case(ModelSpecialty::Cyber; "cyber unified exec is reviewed")]
+#[test_case(ModelSpecialty::General; "general unified exec keeps saved approval")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_prefix_only_bypasses_guardian_for_general_models(
-    command_tool: CommandTool,
     model_specialty: ModelSpecialty,
-    shell_backend: ShellBackend,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));
     skip_if_wine_exec!(Ok(()), "Guardian command reviews require host-native paths");
 
     let server = start_mock_server().await;
-    let builder = match shell_backend {
-        ShellBackend::Standard => test_codex(),
-        ShellBackend::ZshFork => {
-            skip_if_host_windows!(Ok(()));
-            let Some(runtime) = zsh_fork_runtime("cyber model zsh-fork saved prefix")? else {
-                return Ok(());
-            };
-            zsh_fork_test_builder(runtime, AskForApproval::OnRequest)
-        }
-    };
+    let builder = test_codex();
     let mut builder = builder
         .with_model_info_override("gpt-5.4", move |model| {
             if model_specialty == ModelSpecialty::Cyber {
                 model.model_specialty = Some(MODEL_SPECIALTY_CYBER.to_string());
             }
         })
-        .with_config(move |config| {
-            configure_saved_prefix_and_guardian(config);
-            command_tool.configure(config);
-            if shell_backend == ShellBackend::ZshFork && command_tool == CommandTool::UnifiedExec {
-                config
-                    .features
-                    .enable(Feature::UnifiedExecZshFork)
-                    .expect("enable unified-exec zsh fork");
-            }
-        });
+        .with_config(configure_saved_prefix_and_guardian);
     let test = builder.build_with_auto_env(&server).await?;
-    let expected_guardian_review_count = match (model_specialty, shell_backend) {
-        (ModelSpecialty::General, _) => 0,
-        (ModelSpecialty::Cyber, ShellBackend::Standard) => 1,
-        (ModelSpecialty::Cyber, ShellBackend::ZshFork) => 2,
+    let expected_guardian_review_count = match model_specialty {
+        ModelSpecialty::General => 0,
+        ModelSpecialty::Cyber => 1,
     };
 
     let mut response_bodies = vec![command_response(
         "parent-saved-prefix-command",
         "saved-prefix-command",
-        command_tool,
     )?];
     for review_index in 0..expected_guardian_review_count {
         response_bodies.push(guardian_allow_response(&format!(
@@ -222,12 +182,8 @@ async fn saved_prefix_only_bypasses_guardian_for_general_models(
     Ok(())
 }
 
-#[test_case(CommandTool::ShellCommand; "shell command")]
-#[test_case(CommandTool::UnifiedExec; "unified exec")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cyber_model_user_approval_never_offers_a_reusable_prefix(
-    command_tool: CommandTool,
-) -> Result<()> {
+async fn cyber_model_user_approval_never_offers_a_reusable_prefix() -> Result<()> {
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));
     skip_if_wine_exec!(Ok(()), "command approval requires host-native paths");
@@ -239,7 +195,6 @@ async fn cyber_model_user_approval_never_offers_a_reusable_prefix(
         })
         .with_config(move |config| {
             configure_saved_prefix_and_guardian(config);
-            command_tool.configure(config);
             config.approvals_reviewer = ApprovalsReviewer::User;
         });
     let test = builder.build_with_auto_env(&server).await?;
@@ -248,11 +203,7 @@ async fn cyber_model_user_approval_never_offers_a_reusable_prefix(
     let responses = mount_sse_sequence(
         &server,
         vec![
-            command_response(
-                "parent-one-time-approval",
-                "one-time-approval",
-                command_tool,
-            )?,
+            command_response("parent-one-time-approval", "one-time-approval")?,
             sse_completed("parent-one-time-complete"),
         ],
     )
@@ -317,35 +268,33 @@ async fn switching_models_suppresses_and_restores_saved_prefix_approvals() -> Re
     skip_if_wine_exec!(Ok(()), "Guardian command reviews require host-native paths");
 
     let server = start_mock_server().await;
+    let messages = |heading: &str| ModelMessages {
+        permissions: Some(PermissionMessages {
+            approved_command_prefix_saved: Some(heading.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
     let mut builder = test_codex()
-        .with_model_info_override("gpt-5.4", |model| {
+        .with_model_info_override("gpt-5.4", move |model| {
             model.model_specialty = Some(MODEL_SPECIALTY_CYBER.to_string());
+            model.model_messages = Some(messages("Cyber model saved rule"));
         })
-        .with_model("gpt-5.2")
+        .with_model_info_override("gpt-5.2", move |model| {
+            model.model_messages = Some(messages("General model saved rule"));
+        })
         .with_config(configure_saved_prefix_and_guardian);
     let test = builder.build_with_auto_env(&server).await?;
 
     let responses = mount_sse_sequence(
         &server,
         vec![
-            command_response(
-                "parent-general-first-command",
-                "general-first-command",
-                CommandTool::ShellCommand,
-            )?,
+            command_response("parent-general-first-command", "general-first-command")?,
             sse_completed("parent-general-first-complete"),
-            command_response(
-                "parent-cyber-command",
-                "cyber-command",
-                CommandTool::ShellCommand,
-            )?,
+            command_response("parent-cyber-command", "cyber-command")?,
             guardian_allow_response("guardian-cyber-review"),
             sse_completed("parent-cyber-complete"),
-            command_response(
-                "parent-general-last-command",
-                "general-last-command",
-                CommandTool::ShellCommand,
-            )?,
+            command_response("parent-general-last-command", "general-last-command")?,
             sse_completed("parent-general-last-complete"),
         ],
     )
@@ -376,6 +325,7 @@ async fn switching_models_suppresses_and_restores_saved_prefix_approvals() -> Re
         .find(|message| message.contains("<permissions instructions>"))
         .expect("refreshed cyber-model permissions instructions");
     assert!(!cyber_permissions.contains(SAVED_PREFIX));
+    assert!(!cyber_request.body_contains_text("Cyber model saved rule"));
 
     let final_parent_request = requests
         .iter()
@@ -385,10 +335,9 @@ async fn switching_models_suppresses_and_restores_saved_prefix_approvals() -> Re
     assert!(
         final_parent_request
             .message_input_texts("developer")
-            .iter()
-            .any(|message| {
-                message.contains("Approved command prefix saved:") && message.contains(SAVED_PREFIX)
-            }),
+            .contains(&format!(
+                "Approved command prefix saved:\nGeneral model saved rule\n- {SAVED_PREFIX}"
+            )),
         "switching back should restore the original saved-prefix context",
     );
 

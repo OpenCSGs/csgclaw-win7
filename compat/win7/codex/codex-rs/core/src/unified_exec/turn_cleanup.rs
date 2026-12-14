@@ -20,7 +20,7 @@ impl UnifiedExecProcessManager {
                 .collect::<Vec<_>>()
         };
         for entry in entries {
-            unregister_network_approval_for_entry(&entry).await;
+            unregister_network_approval_for_entry(&entry);
             entry.process.terminate();
         }
     }

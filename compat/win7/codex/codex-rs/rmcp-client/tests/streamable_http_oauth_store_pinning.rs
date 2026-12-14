@@ -5,19 +5,28 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use anyhow::Context;
 use codex_config::types::AuthKeyringBackendKind;
 use codex_config::types::OAuthCredentialsStoreMode;
 use codex_exec_server::Environment;
 use codex_exec_server::ExecServerError;
 use codex_exec_server::HttpClient;
+use codex_exec_server::HttpRedirectPolicy;
 use codex_exec_server::HttpRequestParams;
 use codex_exec_server::HttpRequestResponse;
 use codex_exec_server::HttpResponseBodyStream;
+use codex_rmcp_client::McpProtocolMode;
 use codex_rmcp_client::RmcpClient;
+use codex_rmcp_client::StoredOAuthCredentialSnapshot;
 use codex_rmcp_client::StoredOAuthTokens;
+use codex_rmcp_client::StreamableHttpBearerToken;
+use codex_rmcp_client::StreamableHttpRedirectMode;
 use codex_rmcp_client::WrappedOAuthTokenResponse;
+use codex_rmcp_client::delete_enterprise_oauth_tokens;
+use codex_rmcp_client::delete_oauth_tokens;
 use codex_rmcp_client::save_oauth_tokens;
 use codex_rmcp_client::stored_oauth_credential_snapshot;
 use futures::future::BoxFuture;
@@ -48,6 +57,7 @@ const FILE_ACCESS_TOKEN: &str = "stale-file-access-token";
 struct RecordingHttpClient {
     inner: Arc<dyn HttpClient>,
     bearer_tokens: Arc<Mutex<Vec<String>>>,
+    redirect_policies: Arc<Mutex<Vec<HttpRedirectPolicy>>>,
 }
 
 impl RecordingHttpClient {
@@ -55,10 +65,15 @@ impl RecordingHttpClient {
         Self {
             inner,
             bearer_tokens: Arc::new(Mutex::new(Vec::new())),
+            redirect_policies: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    fn record_bearer_token(&self, params: &HttpRequestParams) {
+    fn record_request(&self, params: &HttpRequestParams) {
+        self.redirect_policies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(params.redirect_policy);
         let Some(header) = params
             .headers
             .iter()
@@ -85,7 +100,7 @@ impl HttpClient for RecordingHttpClient {
         &self,
         params: HttpRequestParams,
     ) -> BoxFuture<'_, Result<HttpRequestResponse, ExecServerError>> {
-        self.record_bearer_token(&params);
+        self.record_request(&params);
         self.inner.http_request(params)
     }
 
@@ -93,7 +108,7 @@ impl HttpClient for RecordingHttpClient {
         &self,
         params: HttpRequestParams,
     ) -> BoxFuture<'_, Result<(HttpRequestResponse, HttpResponseBodyStream), ExecServerError>> {
-        self.record_bearer_token(&params);
+        self.record_request(&params);
         self.inner.http_request_stream(params)
     }
 }
@@ -102,6 +117,7 @@ impl HttpClient for RecordingHttpClient {
 struct TestKeyringState {
     secret: Mutex<Option<Vec<u8>>>,
     fail_reads: AtomicBool,
+    entries_built: AtomicUsize,
 }
 
 #[derive(Clone, Debug)]
@@ -162,6 +178,7 @@ impl CredentialBuilderApi for TestCredentialBuilder {
         _service: &str,
         _user: &str,
     ) -> keyring::Result<Box<Credential>> {
+        self.state.entries_built.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(TestCredential {
             state: Arc::clone(&self.state),
         }))
@@ -174,6 +191,50 @@ impl CredentialBuilderApi for TestCredentialBuilder {
     fn persistence(&self) -> CredentialPersistence {
         CredentialPersistence::ProcessOnly
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn transport_provided_bearer_token_avoids_placeholder_headers_and_redirects()
+-> anyhow::Result<()> {
+    let (_server, base_url) = spawn_streamable_http_server().await?;
+    let http_client = RecordingHttpClient::new(Environment::default_for_tests().get_http_client());
+    let client = RmcpClient::new_streamable_http_client_with_protocol_mode_and_redirect_mode(
+        "transport-provided-bearer-token",
+        &format!("{base_url}/mcp"),
+        Some(StreamableHttpBearerToken::ProvidedByHttpClient),
+        /*http_headers*/ None,
+        /*env_http_headers*/ None,
+        /*oauth_config*/ None,
+        OAuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+        Arc::new(http_client.clone()),
+        /*auth_provider*/ None,
+        McpProtocolMode::Legacy,
+        StreamableHttpRedirectMode::AgentPluginV1,
+        codex_rmcp_client::McpOAuthRefreshMode::Legacy,
+        /*request_hook*/ None,
+    )
+    .await?;
+
+    initialize_client(&client).await?;
+    assert_eq!(
+        call_echo_tool(&client, "transport-provided").await?,
+        expected_echo_result("transport-provided")
+    );
+    assert_eq!(http_client.bearer_tokens(), Vec::<String>::new());
+
+    let redirect_policies = http_client
+        .redirect_policies
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(!redirect_policies.is_empty());
+    assert_eq!(
+        redirect_policies,
+        vec![HttpRedirectPolicy::Stop; redirect_policies.len()]
+    );
+
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -216,7 +277,8 @@ async fn auto_store_remains_pinned_across_session_recovery_child() -> anyhow::Re
         &file_tokens,
         OAuthCredentialsStoreMode::File,
         AuthKeyringBackendKind::Direct,
-    )?;
+    )
+    .await?;
     let file_snapshot = stored_oauth_credential_snapshot(
         SERVER_NAME,
         &server_url,
@@ -230,13 +292,15 @@ async fn auto_store_remains_pinned_across_session_recovery_child() -> anyhow::Re
         &keyring_tokens,
         OAuthCredentialsStoreMode::Auto,
         AuthKeyringBackendKind::Direct,
-    )?;
+    )
+    .await?;
     save_oauth_tokens(
         SERVER_NAME,
         &file_tokens,
         OAuthCredentialsStoreMode::File,
         AuthKeyringBackendKind::Direct,
-    )?;
+    )
+    .await?;
     assert_eq!(
         file_snapshot.reload(
             SERVER_NAME,
@@ -301,6 +365,116 @@ async fn auto_store_remains_pinned_across_session_recovery_child() -> anyhow::Re
             .all(|token| token != &format!("Bearer {FILE_ACCESS_TOKEN}")),
         "stale File token must never be sent during recovery: {bearer_tokens:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_oauth_store_bypasses_local_credentials() -> anyhow::Result<()> {
+    const CHILD: &str = "MCP_TEST_DISABLED_STORE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = TempDir::new()?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "disabled_oauth_store_bypasses_local_credentials",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CODEX_HOME", home.path())
+            .status()
+            .await?;
+        assert!(
+            status.success(),
+            "disabled OAuth store child failed: {status}"
+        );
+        assert!(home.path().join(".credentials.json").is_file());
+        return Ok(());
+    }
+
+    let state = Arc::new(TestKeyringState::default());
+    keyring::set_default_credential_builder(Box::new(TestCredentialBuilder {
+        state: Arc::clone(&state),
+    }));
+    let home = std::path::PathBuf::from(std::env::var_os("CODEX_HOME").context("isolated home")?);
+    let url = "https://example.invalid/mcp";
+    let backend = AuthKeyringBackendKind::Direct;
+
+    assert_disabled_operations(url, /*previous*/ None).await?;
+    assert_eq!(std::fs::read_dir(&home)?.count(), 0);
+    assert_eq!(state.entries_built.load(Ordering::SeqCst), 0);
+
+    let mut snapshots = Vec::new();
+    for (mode, token) in [
+        (OAuthCredentialsStoreMode::Keyring, KEYRING_ACCESS_TOKEN),
+        (OAuthCredentialsStoreMode::File, FILE_ACCESS_TOKEN),
+    ] {
+        let tokens = stored_tokens(url, token);
+        save_oauth_tokens(SERVER_NAME, &tokens, mode, backend).await?;
+        let snapshot = stored_oauth_credential_snapshot(SERVER_NAME, url, mode, backend)?
+            .context("expected the seeded credential")?;
+        assert_eq!(snapshot.credentials(), &tokens);
+        snapshots.push((mode, snapshot));
+    }
+    let locks = home.join("mcp-oauth-locks");
+    std::fs::remove_dir_all(&locks)?;
+    let calls_after_seed = state.entries_built.load(Ordering::SeqCst);
+    for (_, snapshot) in &snapshots {
+        assert_disabled_operations(url, Some(snapshot)).await?;
+    }
+    assert_eq!(state.entries_built.load(Ordering::SeqCst), calls_after_seed);
+    assert!(!locks.try_exists()?);
+    for (mode, snapshot) in snapshots {
+        assert_eq!(
+            stored_oauth_credential_snapshot(SERVER_NAME, url, mode, backend)?,
+            Some(snapshot),
+        );
+    }
+    Ok(())
+}
+
+async fn assert_disabled_operations(
+    url: &str,
+    previous: Option<&StoredOAuthCredentialSnapshot>,
+) -> anyhow::Result<()> {
+    let mode = OAuthCredentialsStoreMode::Disabled;
+    for backend in [
+        AuthKeyringBackendKind::Direct,
+        AuthKeyringBackendKind::Secrets,
+    ] {
+        assert_eq!(
+            stored_oauth_credential_snapshot(SERVER_NAME, url, mode, backend)?,
+            None,
+        );
+        assert_eq!(
+            StoredOAuthCredentialSnapshot::for_runtime_refresh(
+                previous,
+                SERVER_NAME,
+                url,
+                mode,
+                backend,
+            )?,
+            None,
+        );
+        if let Some(snapshot) = previous {
+            assert_eq!(snapshot.reload(SERVER_NAME, url, mode, backend)?, None);
+        }
+        assert!(!delete_oauth_tokens(SERVER_NAME, url, mode, backend).await?);
+        assert!(!delete_enterprise_oauth_tokens(SERVER_NAME, url, mode, backend).await?);
+        let result = save_oauth_tokens(
+            SERVER_NAME,
+            &stored_tokens(url, "replacement"),
+            mode,
+            backend,
+        )
+        .await;
+        assert_eq!(
+            result.map_err(|error| error.to_string()),
+            Err(
+                "local MCP OAuth credential storage is disabled by `mcp_oauth_credentials_store`"
+                    .to_string()
+            ),
+        );
+    }
     Ok(())
 }
 

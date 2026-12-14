@@ -857,6 +857,34 @@ mod tests {
     }
 
     #[test]
+    fn keeps_mutating_sed_in_compound_command() {
+        for sed_command in [
+            "sed -n -i.bak 1p secret.txt",
+            "sed -ni.bak 1p secret.txt",
+            "sed -Eni.bak 1p secret.txt",
+        ] {
+            let inner = format!("cat README.md && {sed_command}");
+            assert_parsed(
+                &vec_str(&["bash", "-lc", &inner]),
+                vec![ParsedCommand::Unknown { cmd: inner }],
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_sed_operands_after_double_dash_when_checking_mutation() {
+        let inner = "cat README.md && sed 's/a/x/' -- -input.txt";
+        assert_parsed(
+            &vec_str(&["bash", "-lc", inner]),
+            vec![ParsedCommand::Read {
+                cmd: "cat README.md".to_string(),
+                name: "README.md".to_string(),
+                path: PathBuf::from("README.md"),
+            }],
+        );
+    }
+
+    #[test]
     fn empty_tokens_is_not_small() {
         let empty: Vec<String> = Vec::new();
         assert!(!is_small_formatting_command(&empty));
@@ -1202,15 +1230,33 @@ mod tests {
             }],
         );
 
-        // fd with query and path should capture both
-        assert_parsed(
-            &shlex_split_safe("fd main src"),
-            vec![ParsedCommand::Search {
-                cmd: "fd main src".to_string(),
-                query: Some("main".to_string()),
-                path: Some("src".to_string()),
-            }],
-        );
+        for (cmd, query, path) in [
+            ("fd main src", "main", "src"),
+            ("fd -Hd 1 . repro/scripts", ".", "scripts"),
+            ("fd -d 1 -- -foo repro/scripts", "-foo", "scripts"),
+            ("fd -Hemd 1 repro/scripts", "1", "scripts"),
+            (
+                "fd --max-depth 1 --type f -e py . repro/scripts",
+                ".",
+                "scripts",
+            ),
+            ("fd --min-depth 1 -d 2 . repro/scripts", ".", "scripts"),
+            (
+                "fd --maxdepth 1 --mindepth 1 . repro/scripts",
+                ".",
+                "scripts",
+            ),
+            ("fd 1 --exact-depth 2 repro/scripts", "1", "scripts"),
+        ] {
+            assert_parsed(
+                &shlex_split_safe(cmd),
+                vec![ParsedCommand::Search {
+                    cmd: cmd.to_string(),
+                    query: Some(query.to_string()),
+                    path: Some(path.to_string()),
+                }],
+            );
+        }
     }
 
     #[test]
@@ -1560,7 +1606,8 @@ fn is_valid_sed_n_arg(arg: Option<&str>) -> bool {
 
 fn sed_read_path(args: &[String]) -> Option<String> {
     let args_no_connector = trim_at_connector(args);
-    if has_in_place_flag(&args_no_connector) || !args_no_connector.iter().any(|arg| arg == "-n") {
+    if sed_has_in_place_flag(&args_no_connector) || !args_no_connector.iter().any(|arg| arg == "-n")
+    {
         return None;
     }
     let mut has_range_script = false;
@@ -1706,14 +1753,14 @@ fn skip_flag_values<'a>(args: &'a [String], flags_with_vals: &[&str]) -> Vec<&'a
 }
 
 fn first_non_flag_operand(args: &[String], flags_with_vals: &[&str]) -> Option<String> {
-    positional_operands(args, flags_with_vals)
+    positional_operands(args, |arg| flags_with_vals.contains(&arg))
         .into_iter()
         .next()
         .cloned()
 }
 
 fn single_non_flag_operand(args: &[String], flags_with_vals: &[&str]) -> Option<String> {
-    let mut operands = positional_operands(args, flags_with_vals).into_iter();
+    let mut operands = positional_operands(args, |arg| flags_with_vals.contains(&arg)).into_iter();
     let first = operands.next()?;
     if operands.next().is_some() {
         return None;
@@ -1721,7 +1768,7 @@ fn single_non_flag_operand(args: &[String], flags_with_vals: &[&str]) -> Option<
     Some(first.clone())
 }
 
-fn positional_operands<'a>(args: &'a [String], flags_with_vals: &[&str]) -> Vec<&'a String> {
+fn positional_operands(args: &[String], takes_value: impl Fn(&str) -> bool) -> Vec<&String> {
     let mut out = Vec::new();
     let mut after_double_dash = false;
     let mut skip_next = false;
@@ -1741,7 +1788,7 @@ fn positional_operands<'a>(args: &'a [String], flags_with_vals: &[&str]) -> Vec<
         if arg.starts_with("--") && arg.contains('=') {
             continue;
         }
-        if flags_with_vals.contains(&arg.as_str()) {
+        if takes_value(arg) {
             if i + 1 < args.len() {
                 skip_next = true;
             }
@@ -1900,26 +1947,29 @@ pub fn is_pathish(s: &str) -> bool {
 }
 
 fn parse_fd_query_and_path(tail: &[String]) -> (Option<String>, Option<String>) {
-    let args_no_connector = trim_at_connector(tail);
-    // fd has several flags that take values (e.g., -t/--type, -e/--extension).
-    // Skip those values when extracting positional operands.
-    let candidates = skip_flag_values(
-        &args_no_connector,
-        &[
-            "-t",
-            "--type",
-            "-e",
-            "--extension",
-            "-E",
-            "--exclude",
-            "--search-path",
-        ],
-    );
-    let non_flags: Vec<&String> = candidates
-        .into_iter()
-        .filter(|p| !p.starts_with('-'))
-        .collect();
-    match non_flags.as_slice() {
+    let args = trim_at_connector(tail);
+    let operands = positional_operands(&args, |arg| {
+        if let Some(long) = arg.strip_prefix("--") {
+            return matches!(
+                long,
+                "type"
+                    | "extension"
+                    | "exclude"
+                    | "max-depth"
+                    | "maxdepth"
+                    | "min-depth"
+                    | "mindepth"
+                    | "exact-depth"
+                    | "search-path"
+            );
+        }
+        // Skip grouped switches. In -Hd the depth follows, but in -Hemd the extension is md.
+        arg.strip_prefix('-').is_some_and(|short| {
+            let option = short.trim_start_matches(|c: char| "HIusigFalLp01q".contains(c));
+            matches!(option, "d" | "t" | "e" | "E")
+        })
+    });
+    match operands.as_slice() {
         [one] => {
             if is_pathish(one) {
                 (None, Some(short_display_path(one)))
@@ -2158,8 +2208,10 @@ fn is_small_formatting_command(tokens: &[String]) -> bool {
         }
         "sed" => {
             // Keep `sed -n <range> file` (treated as a file read elsewhere);
-            // otherwise consider it a formatting helper in a pipeline.
-            sed_read_path(&tokens[1..]).is_none()
+            // keep in-place mutations as unknown actions; otherwise consider it
+            // a formatting helper in a pipeline.
+            let args = &tokens[1..];
+            !sed_has_in_place_flag(args) && sed_read_path(args).is_none()
         }
         _ => false,
     }
@@ -2200,7 +2252,8 @@ fn xargs_is_mutating_subcommand(tokens: &[String]) -> bool {
         return false;
     };
     match head.as_str() {
-        "perl" | "ruby" | "sed" => has_in_place_flag(tail),
+        "perl" | "ruby" => has_in_place_flag(tail),
+        "sed" => sed_has_in_place_flag(tail),
         "rg" => tail.iter().any(|token| token == "--replace"),
         _ => false,
     }
@@ -2215,6 +2268,39 @@ fn has_in_place_flag(tokens: &[String]) -> bool {
             || token == "--in-place"
             || token.starts_with("--in-place=")
     })
+}
+
+fn sed_has_in_place_flag(tokens: &[String]) -> bool {
+    let mut tokens = tokens.iter();
+    while let Some(token) = tokens.next() {
+        match token.as_str() {
+            "--" => break,
+            "-e" | "-f" | "--expression" | "--file" => {
+                let _ = tokens.next();
+            }
+            "--in-place" => return true,
+            token if token.starts_with("--in-place=") => return true,
+            token if token.starts_with("--") => {}
+            token => {
+                let Some(short_options) = token.strip_prefix('-') else {
+                    continue;
+                };
+                for (index, option) in short_options.char_indices() {
+                    match option {
+                        'i' => return true,
+                        'e' | 'f' => {
+                            if index + option.len_utf8() == short_options.len() {
+                                let _ = tokens.next();
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn drop_small_formatting_commands(mut commands: Vec<Vec<String>>) -> Vec<Vec<String>> {

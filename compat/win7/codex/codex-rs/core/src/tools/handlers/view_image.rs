@@ -1,3 +1,4 @@
+use codex_code_mode::CodeModeToolResult;
 use codex_exec_server::GetMetadataOptions;
 use codex_exec_server::ReadFileOptions;
 use codex_protocol::items::ImageViewItem;
@@ -7,19 +8,27 @@ use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ImageDetail;
+use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::openai_models::InputModality;
+use codex_utils_image::MAX_SANITIZED_IMAGE_BYTES;
+use codex_utils_image::PromptImageDecoder;
 use codex_utils_image::data_url_from_bytes;
 use serde::Deserialize;
 
 use crate::function_tool::FunctionCallError;
+use crate::image_preparation::ImagePreparationMode;
+use crate::image_preparation::resize_image;
 use crate::original_image_detail::can_request_original_image_detail;
+use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
+use crate::tools::handlers::ToolEnvironmentArgs;
+use crate::tools::handlers::function_tool_environment;
 use crate::tools::handlers::parse_arguments;
-use crate::tools::handlers::resolve_tool_environment;
+use crate::tools::handlers::selected_executor;
 use crate::tools::handlers::view_image_spec::ViewImageToolOptions;
 use crate::tools::handlers::view_image_spec::create_view_image_tool;
 use crate::tools::registry::CoreToolRuntime;
@@ -37,7 +46,7 @@ impl Default for ViewImageHandler {
             options: ViewImageToolOptions {
                 can_request_original_image_detail: false,
                 unified_image_budget: false,
-                include_environment_id: false,
+                environment_id_description: None,
             },
         }
     }
@@ -57,8 +66,6 @@ const VIEW_IMAGE_INVALID_MESSAGE: &str =
 #[derive(Deserialize)]
 struct ViewImageArgs {
     path: String,
-    #[serde(default)]
-    environment_id: Option<String>,
     detail: Option<String>,
 }
 
@@ -92,7 +99,8 @@ impl ViewImageHandler {
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         if !invocation
-            .turn
+            .step_context
+            .settings
             .model_info
             .input_modalities
             .contains(&InputModality::Image)
@@ -103,6 +111,7 @@ impl ViewImageHandler {
         }
 
         let ToolInvocation {
+            environments,
             session,
             turn,
             step_context,
@@ -120,11 +129,7 @@ impl ViewImageHandler {
             }
         };
 
-        let ViewImageArgs {
-            path,
-            environment_id,
-            detail,
-        } = parse_arguments(&arguments)?;
+        let ViewImageArgs { path, detail } = parse_arguments(&arguments)?;
         // Keep accepting previously supported detail hints after they disappear from the schema.
         let detail = match detail.as_deref() {
             None => None,
@@ -137,13 +142,7 @@ impl ViewImageHandler {
             }
         };
 
-        let Some(turn_environment) =
-            resolve_tool_environment(&step_context.environments, environment_id.as_deref())?
-        else {
-            return Err(FunctionCallError::RespondToModel(
-                "view_image is unavailable in this session".to_string(),
-            ));
-        };
+        let turn_environment = selected_executor(&environments, &step_context.environments)?;
         let path_uri = turn_environment.cwd().join(&path).map_err(|err| {
             FunctionCallError::RespondToModel(format!(
                 "unable to resolve image path `{path}` against environment cwd `{}`: {err}",
@@ -151,9 +150,8 @@ impl ViewImageHandler {
             ))
         })?;
         let model_visible_path = path_uri.inferred_native_path_string();
-        let sandbox = turn
-            .file_system_sandbox_context(/*additional_permissions*/ None, turn_environment);
-        let fs = turn_environment.environment.get_filesystem();
+        let sandbox = turn_environment.sandbox_context(/*additional_permissions*/ None);
+        let fs = turn_environment.environment().get_filesystem();
 
         let metadata = fs
             .get_metadata(&path_uri, GetMetadataOptions::default(), Some(&sandbox))
@@ -169,6 +167,16 @@ impl ViewImageHandler {
                 "image path `{model_visible_path}` is not a file"
             )));
         }
+        let mode = ImagePreparationMode::for_model(
+            &turn.config.features,
+            &step_context.settings.model_info,
+        );
+        let sanitize = mode.decoder == PromptImageDecoder::Sanitizer;
+        let invalid_image =
+            || FunctionCallError::RespondToModel(VIEW_IMAGE_INVALID_MESSAGE.to_string());
+        if sanitize && metadata.size > MAX_SANITIZED_IMAGE_BYTES as u64 {
+            return Err(invalid_image());
+        }
         let file_bytes = fs
             .read_file(&path_uri, ReadFileOptions::default(), Some(&sandbox))
             .await
@@ -177,13 +185,15 @@ impl ViewImageHandler {
                     "unable to read image at `{model_visible_path}`: {error}"
                 ))
             })?;
-        // Reject non-images before their bytes can reach code mode without changing
-        // valid image bytes, metadata, or centralized image preparation.
-        image::load_from_memory(&file_bytes).map_err(|_| {
-            FunctionCallError::RespondToModel(VIEW_IMAGE_INVALID_MESSAGE.to_string())
-        })?;
+        // Validate before passing the image to Code Mode or history.
+        if !sanitize {
+            image::load_from_memory(&file_bytes).map_err(|_| invalid_image())?;
+        } else if file_bytes.len() > MAX_SANITIZED_IMAGE_BYTES {
+            return Err(invalid_image());
+        }
 
-        let can_request_original_detail = can_request_original_image_detail(&turn.model_info);
+        let can_request_original_detail =
+            can_request_original_image_detail(&step_context.settings.model_info);
         let use_original_detail = self.options.unified_image_budget
             || can_request_original_detail && matches!(detail, Some(ViewImageDetail::Original));
         let image_detail = if use_original_detail {
@@ -192,11 +202,15 @@ impl ViewImageHandler {
             DEFAULT_IMAGE_DETAIL
         };
 
-        // The history insertion path owns image preparation and resizing.
+        // Return the original so history can resize it and report the change to the model.
         let image_url = data_url_from_bytes("application/octet-stream", &file_bytes);
+        if sanitize {
+            // Check the image now so view_image can report an error before returning it.
+            resize_image(&image_url, &mut Some(image_detail), mode).map_err(|_| invalid_image())?;
+        }
 
         let item = TurnItem::ImageView(ImageViewItem {
-            id: call_id,
+            id: call_id.into(),
             path: path_uri,
         });
         session.emit_turn_item_started(turn.as_ref(), &item).await;
@@ -211,6 +225,13 @@ impl ViewImageHandler {
 }
 
 impl CoreToolRuntime for ViewImageHandler {
+    fn environments_for_input(
+        &self,
+        invocation: &ToolInvocation,
+    ) -> Result<ToolEnvironments, FunctionCallError> {
+        function_tool_environment(invocation, |args: ToolEnvironmentArgs| args.environment_id)
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
@@ -223,7 +244,7 @@ pub struct ViewImageOutput {
 }
 
 impl ToolOutput for ViewImageOutput {
-    fn log_preview(&self) -> String {
+    fn log_output(&self) -> String {
         format!("<image data URL omitted: {} bytes>", self.image_url.len())
     }
 
@@ -234,7 +255,9 @@ impl ToolOutput for ViewImageOutput {
     fn to_response_item(&self, call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
         let body =
             FunctionCallOutputBody::ContentItems(vec![FunctionCallOutputContentItem::InputImage {
-                image_url: self.image_url.clone(),
+                image: ImageReference::Inline {
+                    image_url: self.image_url.clone(),
+                },
                 detail: Some(self.image_detail),
             }]);
         let output = FunctionCallOutputPayload {
@@ -248,15 +271,16 @@ impl ToolOutput for ViewImageOutput {
         }
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> serde_json::Value {
-        if self.unified_image_budget {
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
+        let value = if self.unified_image_budget {
             serde_json::json!({ "image_url": self.image_url })
         } else {
             serde_json::json!({
                 "image_url": self.image_url,
                 "detail": self.image_detail
             })
-        }
+        };
+        CodeModeToolResult::from(value)
     }
 }
 
@@ -272,6 +296,10 @@ mod tests {
     use crate::tools::context::ToolInvocation;
     use crate::turn_diff_tracker::TurnDiffTracker;
     use codex_protocol::models::PermissionProfile;
+    use codex_protocol::permissions::FileSystemAccessMode;
+    use codex_protocol::permissions::FileSystemSandboxEntry;
+    use codex_protocol::permissions::FileSystemSandboxPolicy;
+    use codex_protocol::permissions::NetworkSandboxPolicy;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use codex_utils_path_uri::PathUri;
     use core_test_support::TempDirExt;
@@ -284,22 +312,24 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
-    fn replace_primary_environment_cwd(turn: &mut crate::TurnContext, cwd: AbsolutePathBuf) {
-        let current = turn
-            .environments
+    fn replace_default_environment_cwd(turn: &mut crate::TurnContext, cwd: AbsolutePathBuf) {
+        let mut current = turn
+            .initial_environments
             .turn_environments()
             .next()
             .cloned()
             .expect("default local turn environment");
+        current.config_mut().workspace_roots.clear();
         let mut selection = current.selection;
         selection.cwd = PathUri::from_abs_path(&cwd);
         selection.workspace_roots.clear();
-        turn.environments.environments[0] = TurnEnvironmentState::Ready(TurnEnvironment::new(
-            selection,
-            current.config_origin,
-            current.environment,
-            current.shell,
-        ));
+        turn.initial_environments.environments[0] =
+            TurnEnvironmentState::Ready(TurnEnvironment::from_attachment(
+                selection,
+                current.config_origin,
+                current.attachment,
+                current.shell,
+            ));
     }
 
     fn tiny_png() -> Vec<u8> {
@@ -323,7 +353,7 @@ mod tests {
             unified_image_budget: false,
         };
 
-        assert_eq!(output.log_preview(), "<image data URL omitted: 25 bytes>");
+        assert_eq!(output.log_output(), "<image data URL omitted: 25 bytes>");
     }
 
     #[test]
@@ -334,9 +364,11 @@ mod tests {
             unified_image_budget: false,
         };
 
-        let result = output.code_mode_result(&ToolPayload::Function {
-            arguments: "{}".to_string(),
-        });
+        let result = output
+            .code_mode_result(&ToolPayload::Function {
+                arguments: "{}".to_string(),
+            })
+            .into_json();
 
         assert_eq!(
             result,
@@ -353,19 +385,26 @@ mod tests {
         let image_dir = tempfile::tempdir().expect("create image temp dir");
         let image_cwd = image_dir.abs();
 
-        replace_primary_environment_cwd(&mut turn, image_cwd.clone());
+        replace_default_environment_cwd(&mut turn, image_cwd.clone());
         let image_path = image_cwd.join("image.png");
         std::fs::write(image_path.as_path(), tiny_png()).expect("write test image");
         Arc::make_mut(&mut turn.config)
             .permissions
             .set_permission_profile(PermissionProfile::Disabled)
             .expect("set thread permission profile");
-        let TurnEnvironmentState::Ready(environment) = &mut turn.environments.environments[0]
+        let TurnEnvironmentState::Ready(environment) =
+            &mut turn.initial_environments.environments[0]
         else {
-            panic!("primary environment should be ready");
+            panic!("default environment should be ready");
         };
         environment.config_mut().permission_profile =
-            PermissionProfileSnapshot::legacy(PermissionProfile::read_only());
+            PermissionProfileSnapshot::legacy(PermissionProfile::from_runtime_permissions(
+                &FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
+                    image_cwd.into(),
+                    FileSystemAccessMode::Read,
+                )]),
+                NetworkSandboxPolicy::Restricted,
+            ));
         let turn = Arc::new(turn);
 
         let result = ViewImageHandler::default()
@@ -375,9 +414,11 @@ mod tests {
                 turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-view-image".to_string(),
+                call_id: "call-view-image".into(),
                 tool_name: codex_tools::ToolName::plain("view_image"),
                 source: ToolCallSource::Direct,
+                native_call: None,
+                environments: Default::default(),
                 payload: ToolPayload::Function {
                     arguments: json!({ "path": "image.png" }).to_string(),
                 },
@@ -405,9 +446,11 @@ mod tests {
                 turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-view-image".to_string(),
+                call_id: "call-view-image".into(),
                 tool_name: codex_tools::ToolName::plain("view_image"),
                 source: ToolCallSource::Direct,
+                native_call: None,
+                environments: Default::default(),
                 payload: ToolPayload::Function {
                     arguments: json!({ "path": "image.png", "detail": "low" }).to_string(),
                 },
@@ -429,12 +472,13 @@ mod tests {
         let image_dir = tempfile::tempdir().expect("create image temp dir");
         let image_cwd = image_dir.abs();
 
-        replace_primary_environment_cwd(&mut turn, image_cwd.clone());
+        replace_default_environment_cwd(&mut turn, image_cwd.clone());
         let image_path = image_cwd.join("image.png");
         std::fs::write(image_path.as_path(), tiny_png()).expect("write test image");
-        let TurnEnvironmentState::Ready(environment) = &mut turn.environments.environments[0]
+        let TurnEnvironmentState::Ready(environment) =
+            &mut turn.initial_environments.environments[0]
         else {
-            panic!("primary environment should be ready");
+            panic!("default environment should be ready");
         };
         environment.config_mut().permission_profile =
             PermissionProfileSnapshot::legacy(PermissionProfile::Disabled);
@@ -447,9 +491,11 @@ mod tests {
                 turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-view-image".to_string(),
+                call_id: "call-view-image".into(),
                 tool_name: codex_tools::ToolName::plain("view_image"),
                 source: ToolCallSource::Direct,
+                native_call: None,
+                environments: Default::default(),
                 payload: ToolPayload::Function {
                     arguments: json!({ "path": "image.png", "detail": "high" }).to_string(),
                 },
@@ -465,13 +511,14 @@ mod tests {
         let image_dir = tempfile::tempdir().expect("create image temp dir");
         let image_cwd = image_dir.abs();
 
-        replace_primary_environment_cwd(&mut turn, image_cwd.clone());
+        replace_default_environment_cwd(&mut turn, image_cwd.clone());
         let image_path = image_cwd.join("not-an-image.txt");
         std::fs::write(image_path.as_path(), b"arbitrary file contents")
             .expect("write invalid image");
-        let TurnEnvironmentState::Ready(environment) = &mut turn.environments.environments[0]
+        let TurnEnvironmentState::Ready(environment) =
+            &mut turn.initial_environments.environments[0]
         else {
-            panic!("primary environment should be ready");
+            panic!("default environment should be ready");
         };
         environment.config_mut().permission_profile =
             PermissionProfileSnapshot::legacy(PermissionProfile::Disabled);
@@ -484,12 +531,14 @@ mod tests {
                 turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-                call_id: "call-view-image".to_string(),
+                call_id: "call-view-image".into(),
                 tool_name: codex_tools::ToolName::plain("view_image"),
                 source: ToolCallSource::CodeMode {
                     cell_id: "cell-1".to_string(),
                     runtime_tool_call_id: "tool-1".to_string(),
                 },
+                native_call: None,
+                environments: Default::default(),
                 payload: ToolPayload::Function {
                     arguments: json!({ "path": "not-an-image.txt" }).to_string(),
                 },

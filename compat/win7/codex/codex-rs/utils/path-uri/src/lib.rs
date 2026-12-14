@@ -24,12 +24,15 @@ use url::Url;
 
 mod absolute_path_normalization;
 mod api_path_string;
+mod config_path;
 mod native_path_bytes;
+mod platform;
 
 use absolute_path_normalization::path_uri_from_segments;
 
 pub use api_path_string::LegacyAppPathString;
 pub use api_path_string::LegacyAppPathStringError;
+pub use platform::Platform;
 
 pub const FILE_SCHEME: &str = "file";
 const BAD_PATH_URI_PREFIX: &str = "file:///%00/bad/path/";
@@ -186,6 +189,13 @@ impl PathUri {
         self.0.path()
     }
 
+    /// Returns the percent-decoded URI path without requiring valid UTF-8.
+    ///
+    /// The URL authority is not included.
+    pub fn decoded_path_bytes(&self) -> Cow<'_, [u8]> {
+        urlencoding::decode_binary(self.encoded_path().as_bytes())
+    }
+
     fn windows_identity_path_bytes(&self) -> Option<Cow<'_, [u8]>> {
         if self.infer_path_convention() != Some(PathConvention::Windows)
             || self.opaque_fallback_bytes().is_some()
@@ -338,13 +348,44 @@ impl PathUri {
             return false;
         }
         let convention = convention.unwrap_or(PathConvention::Posix);
-        let Some(path_segments) = containment_path_segments(&self.0, convention) else {
+        let Some(mut path_segments) = containment_path_segments(&self.0, convention) else {
             return false;
         };
         let Some(base_segments) = containment_path_segments(&base.0, convention) else {
             return false;
         };
-        native_path_segments_start_with(&path_segments, &base_segments, convention)
+        strip_native_path_segments_prefix(&mut path_segments, base_segments, convention)
+    }
+
+    /// Returns whether the lexical subtrees rooted at these URIs overlap.
+    ///
+    /// Returns `None` when either URI does not expose unambiguous lexical
+    /// components. Equal URIs are known to overlap even when they are opaque.
+    pub fn overlaps(&self, other: &Self) -> Option<bool> {
+        if self == other {
+            return Some(true);
+        }
+        self.lexical_depth()?;
+        other.lexical_depth()?;
+        Some(self.starts_with(other) || other.starts_with(self))
+    }
+
+    /// Returns true for a fallback URI that losslessly stores native path bytes.
+    pub fn is_opaque(&self) -> bool {
+        self.opaque_fallback_bytes().is_some()
+    }
+
+    /// Returns the number of non-empty path segments when this URI is safe for
+    /// lexical containment.
+    ///
+    /// Opaque fallback URIs and segments containing encoded native separators
+    /// return `None` because they do not expose unambiguous component boundaries.
+    pub fn lexical_depth(&self) -> Option<usize> {
+        if decode_bad_path_uri(&self.0).is_some() {
+            return None;
+        }
+        let convention = self.infer_path_convention()?;
+        containment_path_segments(&self.0, convention).map(Iterator::count)
     }
 
     /// Returns the decoded relative path from `base` to this URI.
@@ -369,20 +410,18 @@ impl PathUri {
         }
 
         let convention = self.infer_path_convention()?;
-        let path_segments = containment_path_segments(&self.0, convention)?;
+        let mut path_segments = containment_path_segments(&self.0, convention)?;
         let base_segments = containment_path_segments(&base.0, convention)?;
-        if !native_path_segments_start_with(&path_segments, &base_segments, convention) {
+        if !strip_native_path_segments_prefix(&mut path_segments, base_segments, convention) {
             return None;
         }
-        let relative_segments = &path_segments[base_segments.len()..];
         let separator = match convention {
             PathConvention::Posix => "/",
             PathConvention::Windows => "\\",
         };
         Some(
-            relative_segments
-                .iter()
-                .map(|segment| decode_uri_path(segment))
+            path_segments
+                .map(decode_uri_path)
                 .collect::<Vec<_>>()
                 .join(separator),
         )
@@ -432,7 +471,8 @@ impl PathUri {
                 .path_segments()
                 .and_then(|mut segments| segments.find(|segment| !segment.is_empty()))
                 .is_some_and(|segment| {
-                    matches!(segment.as_bytes(), [drive, b':'] if drive.eq_ignore_ascii_case(&path_bytes[0]))
+                    is_windows_drive_uri_segment(segment)
+                        && segment.as_bytes()[0].eq_ignore_ascii_case(&path_bytes[0])
                 });
             if !same_drive {
                 return Err(PathUriParseError::InvalidFileUriPath {
@@ -492,14 +532,39 @@ impl PathUri {
         Self::try_from(url)
     }
 
+    /// Lexically resolves a relative native path that remains at or below this URI.
+    ///
+    /// Absolute, Windows root- or drive-relative, and escaping paths are rejected.
+    pub fn join_descendant(&self, path: &str) -> Result<Self, PathUriParseError> {
+        let descendant = self.join(path)?;
+        let windows = self.infer_path_convention() == Some(PathConvention::Windows);
+        if path.starts_with('/')
+            || windows
+                && (path.starts_with('\\')
+                    || PathConvention::Windows
+                        .path_segments(path)
+                        .any(|segment| segment.contains(':')))
+            || !descendant.starts_with(self)
+        {
+            return Err(PathUriParseError::JoinPathMustBeDescendant(
+                path.to_string(),
+            ));
+        }
+        Ok(descendant)
+    }
+
     /// Converts this file URI to a path using the current host's path rules.
     ///
     /// The URI's inferred path convention must match the current host. Conversion should succeed
     /// when the URI was created from an [`AbsolutePathBuf`] on the current host, including fallback
     /// URIs created by [`Self::from_abs_path`]. Foreign conventions are rejected rather than being
-    /// projected onto a syntactically valid but unrelated host path.
+    /// projected onto a syntactically valid but unrelated host path. Encoded Windows path
+    /// separators are rejected before native conversion can reinterpret URI segment boundaries.
     pub fn to_abs_path(&self) -> io::Result<AbsolutePathBuf> {
-        if self.infer_path_convention() != Some(PathConvention::native()) {
+        if self.infer_path_convention() != Some(PathConvention::native())
+            || (PathConvention::native() == PathConvention::Windows
+                && containment_path_segments(&self.0, PathConvention::Windows).is_none())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 PathUriParseError::InvalidFileUriPath {
@@ -519,10 +584,8 @@ impl PathUri {
             let decoded_path = {
                 use std::os::windows::ffi::OsStringExt;
                 path_bytes.len().is_multiple_of(2).then(|| {
-                    let path_wide = path_bytes
-                        .chunks_exact(2)
-                        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-                        .collect::<Vec<_>>();
+                    let (units, _) = path_bytes.as_chunks();
+                    let path_wide: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
                     std::path::PathBuf::from(std::ffi::OsString::from_wide(&path_wide))
                 })
             };
@@ -700,55 +763,73 @@ fn decode_bad_path_uri(url: &Url) -> Option<Vec<u8>> {
 }
 
 fn is_windows_drive_uri_segment(segment: &str) -> bool {
-    matches!(segment.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
+    matches!(
+        segment.as_bytes(),
+        [drive, b':'] | [drive, b'%', b'3', b'A' | b'a'] if drive.is_ascii_alphabetic()
+    )
 }
 
-fn containment_path_segments(url: &Url, convention: PathConvention) -> Option<Vec<&str>> {
-    let segments = url
-        .path_segments()?
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>();
-    (!segments.iter().any(|segment| {
-        urlencoding::decode_binary(segment.as_bytes())
-            .iter()
-            .any(|byte| *byte == b'/' || (convention == PathConvention::Windows && *byte == b'\\'))
-    }))
-    .then_some(segments)
+fn containment_path_segments(
+    url: &Url,
+    convention: PathConvention,
+) -> Option<impl Iterator<Item = &str>> {
+    let segments = url.path_segments()?.filter(|segment| !segment.is_empty());
+    let windows = convention == PathConvention::Windows;
+    // Check the whole path, including any suffix beyond a matched prefix. Plain URI
+    // paths already use slash boundaries and do not need per-segment decoding.
+    if url
+        .path()
+        .bytes()
+        .any(|byte| byte == b'%' || (windows && byte == b'\\'))
+        && segments.clone().any(|segment| {
+            urlencoding::decode_binary(segment.as_bytes())
+                .iter()
+                .any(|byte| *byte == b'/' || (windows && *byte == b'\\'))
+        })
+    {
+        return None;
+    }
+    Some(segments)
 }
 
-fn native_path_segments_start_with(
-    path_segments: &[&str],
-    base_segments: &[&str],
+fn strip_native_path_segments_prefix<'a, 'b>(
+    path: &mut impl Iterator<Item = &'a str>,
+    mut base: impl Iterator<Item = &'b str>,
     convention: PathConvention,
 ) -> bool {
-    match convention {
-        PathConvention::Posix => path_segments.starts_with(base_segments),
-        PathConvention::Windows => {
-            path_segments.len() >= base_segments.len()
-                && path_segments.iter().zip(base_segments).all(|(path, base)| {
-                    path.eq_ignore_ascii_case(base)
-                        || decode_uri_path(path).eq_ignore_ascii_case(&decode_uri_path(base))
-                })
-        }
-    }
+    base.all(|base| {
+        path.next().is_some_and(|path| match convention {
+            PathConvention::Posix => {
+                path == base
+                    || ((path.contains('%') || base.contains('%'))
+                        && urlencoding::decode_binary(path.as_bytes())
+                            == urlencoding::decode_binary(base.as_bytes()))
+            }
+            PathConvention::Windows => {
+                path.eq_ignore_ascii_case(base)
+                    || decode_uri_path(path).eq_ignore_ascii_case(&decode_uri_path(base))
+            }
+        })
+    })
 }
 
 fn infer_opaque_path_convention(path_bytes: &[u8]) -> Option<PathConvention> {
-    if path_bytes.starts_with(b"/") {
+    // A UTF-16LE Windows slash starts with `/\0`, unlike a POSIX root.
+    if path_bytes.starts_with(b"/") && !path_bytes.starts_with(b"/\0") {
         return Some(PathConvention::Posix);
     }
     if !path_bytes.len().is_multiple_of(2) {
         return None;
     }
 
-    let mut path_wide = path_bytes
-        .chunks_exact(2)
-        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+    let (units, _) = path_bytes.as_chunks();
+    let mut path_wide = units.iter().copied().map(u16::from_le_bytes);
     let first = path_wide.next()?;
     let second = path_wide.next()?;
     let has_drive = u8::try_from(first).is_ok_and(|drive| drive.is_ascii_alphabetic())
         && second == u16::from(b':');
-    let has_unc_prefix = first == u16::from(b'\\') && second == u16::from(b'\\');
+    let is_separator = |character| character == u16::from(b'\\') || character == u16::from(b'/');
+    let has_unc_prefix = is_separator(first) && is_separator(second);
     (has_drive || has_unc_prefix).then_some(PathConvention::Windows)
 }
 
@@ -818,11 +899,19 @@ fn parse_unnormalized_windows_path(path: &str) -> Option<PathUri> {
         let mut components = path[2..].split(is_windows_separator_char);
         let host = components.next().filter(|host| !host.is_empty())?;
         let share = components.next().filter(|share| !share.is_empty())?;
+        if matches!(host, "." | "..") || matches!(share, "." | "..") {
+            return Some(windows_opaque_path_uri(path));
+        }
         return path_uri_from_segments(
             PathConvention::Windows,
             Some(host),
             std::iter::once(share).chain(components),
         )
+        .filter(|uri| {
+            uri.0
+                .host_str()
+                .is_some_and(|parsed| parsed.eq_ignore_ascii_case(host))
+        })
         .or_else(|| Some(windows_opaque_path_uri(path)));
     }
 
@@ -893,8 +982,8 @@ pub enum PathUriParseError {
     QueryNotAllowed,
     #[error("fragments are not allowed in path URIs")]
     FragmentNotAllowed,
-    #[error("path `{0}` must be relative when joining a path URI")]
-    JoinPathMustBeRelative(String),
+    #[error("path `{0}` must resolve to a relative descendant when joining a path URI")]
+    JoinPathMustBeDescendant(String),
 }
 
 /// Path syntax used to render a [`PathUri`] as an operating-system path.
@@ -920,6 +1009,16 @@ impl PathConvention {
     #[cfg(unix)]
     pub const fn native() -> Self {
         Self::Posix
+    }
+
+    /// Returns the suffix of `~` paths using this grammar's separators.
+    /// Named-user paths such as `~someone/private` are not home-relative.
+    pub fn home_relative_suffix(self, path: &str) -> Option<&str> {
+        let suffix = path.strip_prefix('~')?;
+        (suffix.is_empty()
+            || suffix.starts_with('/')
+            || self == Self::Windows && suffix.starts_with('\\'))
+        .then_some(suffix)
     }
 
     /// Splits absolute or relative native path text into lexical segments.

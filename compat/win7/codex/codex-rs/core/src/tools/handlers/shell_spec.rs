@@ -1,28 +1,16 @@
+use super::ENVIRONMENT_ID_DESCRIPTION;
+use super::LEGACY_ENVIRONMENT_ID_DESCRIPTION;
+use super::unified_exec::ExecCommandHandlerOptions;
 use codex_tools::JsonSchema;
+use codex_tools::ResponsesApiNamespace;
+use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CommandToolOptions {
-    pub allow_login_shell: bool,
-    pub exec_permission_approvals_enabled: bool,
-}
-
-#[cfg(test)]
-pub fn create_exec_command_tool(options: CommandToolOptions) -> ToolSpec {
-    create_exec_command_tool_with_environment_id(
-        options, /*include_environment_id*/ false, /*include_shell_parameter*/ true,
-    )
-}
-
-pub(crate) fn create_exec_command_tool_with_environment_id(
-    options: CommandToolOptions,
-    include_environment_id: bool,
-    include_shell_parameter: bool,
-) -> ToolSpec {
+pub(crate) fn create_exec_command_tool(options: ExecCommandHandlerOptions) -> ToolSpec {
     let yield_time_ms_description = if cfg!(windows) {
         "Maximum time to wait before returning a session ID for a still-running command. Commands that finish sooner return immediately. For ordinary commands, omit this parameter to use the 10000 ms default. Effective range on Windows is 10000-30000 ms."
     } else {
@@ -58,30 +46,27 @@ pub(crate) fn create_exec_command_tool_with_environment_id(
             )),
         ),
     ]);
-    if include_shell_parameter {
-        properties.insert(
-            "shell".to_string(),
-            JsonSchema::string(Some(
-                "Shell binary to launch. Defaults to the user's default shell.".to_string(),
-            )),
-        );
-    }
-    if options.allow_login_shell {
-        properties.insert(
-            "login".to_string(),
-            JsonSchema::boolean(Some(
-                "True runs the shell with -l/-i semantics; false disables them. Defaults to true."
-                    .to_string(),
-            )),
-        );
-    }
-    if include_environment_id {
+    properties.insert(
+        "shell".to_string(),
+        JsonSchema::string(Some(
+            "Shell binary to launch. Defaults to the user's default shell.".to_string(),
+        )),
+    );
+    properties.insert(
+        "login".to_string(),
+        JsonSchema::boolean(Some(
+            if options.has_powershell {
+                "Login-shell startup. In PowerShell, false skips profiles. Keep them enabled for profile-defined commands, even unattended. Omit to inherit."
+            } else {
+                "Request login-shell startup. Omit to inherit."
+            }
+            .to_string(),
+        )),
+    );
+    if let Some(description) = options.environment_id_description {
         properties.insert(
             "environment_id".to_string(),
-            JsonSchema::string(Some(
-                "Environment id from <environment_context>. Omit to use the primary environment."
-                    .to_string(),
-            )),
+            JsonSchema::string(Some(description.to_string())),
         );
     }
     properties.extend(create_approval_parameters(
@@ -90,7 +75,7 @@ pub(crate) fn create_exec_command_tool_with_environment_id(
 
     ToolSpec::Function(ResponsesApiTool {
         name: "exec_command".to_string(),
-        description: if cfg!(windows) {
+        description: if options.include_windows_shell_guidance {
             format!(
                 "Runs a command in a PTY, returning output or a session ID for ongoing interaction.\n\n{}",
                 windows_shell_guidance()
@@ -106,7 +91,7 @@ pub(crate) fn create_exec_command_tool_with_environment_id(
             Some(vec!["cmd".to_string()]),
             Some(false.into()),
         ),
-        output_schema: Some(unified_exec_output_schema()),
+        output_schema: Some(unified_exec_output_schema().into()),
     })
 }
 
@@ -150,81 +135,25 @@ pub fn create_write_stdin_tool() -> ToolSpec {
             Some(vec!["session_id".to_string()]),
             Some(false.into()),
         ),
-        output_schema: Some(unified_exec_output_schema()),
+        output_schema: Some(unified_exec_output_schema().into()),
     })
 }
 
-pub fn create_shell_command_tool(options: CommandToolOptions) -> ToolSpec {
-    let mut properties = BTreeMap::from([
+pub(crate) const PERMISSIONS_NAMESPACE: &str = "permissions";
+pub(crate) const REQUEST_PERMISSIONS_TOOL_NAME: &str = "request_permissions";
+
+pub(crate) fn create_request_permissions_tool(per_environment_context: bool) -> ToolSpec {
+    let (targeting, id_description) = if per_environment_context {
         (
-            "command".to_string(),
-            JsonSchema::string(Some(
-                "Shell script to run in the user's default shell.".to_string(),
-            )),
-        ),
-        (
-            "workdir".to_string(),
-            JsonSchema::string(Some(
-                "Working directory for the command. Defaults to the turn cwd.".to_string(),
-            )),
-        ),
-        (
-            "timeout_ms".to_string(),
-            JsonSchema::number(Some(
-                "Maximum command runtime. Defaults to 10000 ms.".to_string(),
-            )),
-        ),
-    ]);
-    if options.allow_login_shell {
-        properties.insert(
-            "login".to_string(),
-            JsonSchema::boolean(Some(
-                "True runs with login shell semantics; false disables them. Defaults to true."
-                    .to_string(),
-            )),
-        );
-    }
-    properties.extend(create_approval_parameters(
-        options.exec_permission_approvals_enabled,
-    ));
-
-    let description = if cfg!(windows) {
-        format!(
-            r#"Runs a Powershell command (Windows) and returns its output.
-
-Examples of valid command strings:
-
-- ls -a (show hidden): "Get-ChildItem -Force"
-- recursive find by name: "Get-ChildItem -Recurse -Filter *.py"
-- recursive grep: "Get-ChildItem -Path C:\\myrepo -Recurse | Select-String -Pattern 'TODO' -CaseSensitive"
-- ps aux | grep python: "Get-Process | Where-Object {{ $_.ProcessName -like '*python*' }}"
-- setting an env var: "$env:FOO='bar'; echo $env:FOO"
-- running an inline Python script: "@'\\nprint('Hello, world!')\\n'@ | python -"
-
-{}"#,
-            windows_shell_guidance()
+            "`environment_id` is required when more than one environment is attached.",
+            ENVIRONMENT_ID_DESCRIPTION,
         )
     } else {
-        r#"Runs a shell command and returns its output.
-- Always set the `workdir` param when using the shell_command function. Do not use `cd` unless absolutely necessary."#
-            .to_string()
+        (
+            "Use environment_id to target a specific attached environment; omit it to use the primary environment.",
+            LEGACY_ENVIRONMENT_ID_DESCRIPTION,
+        )
     };
-
-    ToolSpec::Function(ResponsesApiTool {
-        name: "shell_command".to_string(),
-        description,
-        strict: false,
-        defer_loading: None,
-        parameters: JsonSchema::object(
-            properties,
-            Some(vec!["command".to_string()]),
-            Some(false.into()),
-        ),
-        output_schema: None,
-    })
-}
-
-pub fn create_request_permissions_tool(description: String) -> ToolSpec {
     let properties = BTreeMap::from([
         (
             "reason".to_string(),
@@ -234,17 +163,16 @@ pub fn create_request_permissions_tool(description: String) -> ToolSpec {
         ),
         (
             "environment_id".to_string(),
-            JsonSchema::string(Some(
-                "Environment id from <environment_context>. Omit to use the primary environment."
-                    .to_string(),
-            )),
+            JsonSchema::string(Some(id_description.to_string())),
         ),
         ("permissions".to_string(), permission_profile_schema()),
     ]);
 
-    ToolSpec::Function(ResponsesApiTool {
-        name: "request_permissions".to_string(),
-        description,
+    let tool = ResponsesApiTool {
+        name: REQUEST_PERMISSIONS_TOOL_NAME.to_string(),
+        description: format!(
+            "Request additional filesystem or network permissions from the user and wait for the client to grant a subset of the requested permission profile. {targeting} Relative filesystem paths resolve against the selected environment cwd. Granted permissions apply automatically to later shell-like commands in the current turn, or for the rest of the session if the client approves them at session scope."
+        ),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(
@@ -253,12 +181,12 @@ pub fn create_request_permissions_tool(description: String) -> ToolSpec {
             Some(false.into()),
         ),
         output_schema: None,
+    };
+    ToolSpec::Namespace(ResponsesApiNamespace {
+        name: PERMISSIONS_NAMESPACE.to_string(),
+        description: "Request additional filesystem or network permissions.".to_string(),
+        tools: vec![ResponsesApiNamespaceTool::Function(tool)],
     })
-}
-
-pub fn request_permissions_tool_description() -> String {
-    "Request additional filesystem or network permissions from the user and wait for the client to grant a subset of the requested permission profile. Use environment_id to target a specific attached environment; omit it to use the primary environment. Relative filesystem paths resolve against the selected environment cwd. Granted permissions apply automatically to later shell-like commands in the current turn, or for the rest of the session if the client approves them at session scope."
-        .to_string()
 }
 
 fn unified_exec_output_schema() -> Value {
@@ -335,7 +263,7 @@ fn create_approval_parameters(
         let mut additional_permissions = permission_profile_schema();
         additional_permissions.description = Some(
             "Sandboxed filesystem or network access for this command; only with `sandbox_permissions: \"with_additional_permissions\"`."
-                .to_string(),
+                .into(),
         );
         properties.insert("additional_permissions".to_string(), additional_permissions);
     }
@@ -352,7 +280,7 @@ fn permission_profile_schema() -> JsonSchema {
         /*required*/ None,
         Some(false.into()),
     );
-    schema.description = Some("Filesystem or network access request.".to_string());
+    schema.description = Some("Filesystem or network access request.".into());
     schema
 }
 
@@ -367,7 +295,7 @@ fn network_permissions_schema() -> JsonSchema {
         /*required*/ None,
         Some(false.into()),
     );
-    schema.description = Some("Network access request.".to_string());
+    schema.description = Some("Network access request.".into());
     schema
 }
 
@@ -398,7 +326,7 @@ fn file_system_permissions_schema() -> JsonSchema {
         /*required*/ None,
         Some(false.into()),
     );
-    schema.description = Some("Filesystem access request.".to_string());
+    schema.description = Some("Filesystem access request.".into());
     schema
 }
 

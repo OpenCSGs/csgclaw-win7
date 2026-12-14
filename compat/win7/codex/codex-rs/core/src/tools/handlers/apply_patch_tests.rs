@@ -1,10 +1,13 @@
 use super::*;
 use codex_apply_patch::MaybeApplyPatchVerified;
 use codex_exec_server::LOCAL_FS;
+use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
+use codex_protocol::permissions::FileSystemSandboxPolicyContext;
 use codex_protocol::protocol::FileChange;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use core_test_support::PathBufExt;
 use core_test_support::PathExt;
 use pretty_assertions::assert_eq;
@@ -14,6 +17,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
+
+fn local_context(cwd: &PathUri) -> FileSystemSandboxPolicyContext<'_> {
+    FileSystemSandboxPolicyContext {
+        cwd,
+        workspace_roots: std::slice::from_ref(cwd),
+        user_home_dir: None,
+        temporary_directories: None,
+    }
+}
 
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
@@ -39,29 +51,13 @@ async fn invocation_for_payload(payload: ToolPayload) -> ToolInvocation {
         turn,
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
-        call_id: "call-apply-patch".to_string(),
+        call_id: "call-apply-patch".into(),
         tool_name: codex_tools::ToolName::plain("apply_patch"),
         source: crate::tools::context::ToolCallSource::Direct,
         payload,
+        native_call: None,
+        environments: Default::default(),
     }
-}
-
-#[tokio::test]
-async fn file_update_mode_follows_preserve_line_endings_feature() {
-    let (_, mut turn) = make_session_and_context().await;
-    assert_eq!(
-        apply_patch_file_update_mode(&turn),
-        codex_apply_patch::ApplyPatchFileUpdateMode::NormalizeToLf
-    );
-
-    Arc::make_mut(&mut turn.config)
-        .features
-        .enable(codex_features::Feature::ApplyPatchPreserveLineEndings)
-        .expect("feature should be enabled");
-    assert_eq!(
-        apply_patch_file_update_mode(&turn),
-        codex_apply_patch::ApplyPatchFileUpdateMode::PreserveLineEndings
-    );
 }
 
 #[tokio::test]
@@ -95,8 +91,10 @@ async fn post_tool_use_payload_uses_patch_input_and_tool_output() {
     assert_eq!(
         handler.post_tool_use_payload(&invocation, &output),
         Some(PostToolUsePayload {
+            tool_cwd: None,
             tool_name: HookToolName::apply_patch(),
             tool_use_id: "call-apply-patch".to_string(),
+            parent_tool_use_id: None,
             tool_input: json!({ "command": patch }),
             tool_response: json!("Success. Updated files."),
         })
@@ -216,22 +214,6 @@ fn diff_consumer_sends_next_update_after_buffer_interval() {
     );
 }
 
-#[test]
-fn reconcile_environment_id_requires_selection_when_enabled() {
-    assert_eq!(
-        require_environment_id(Some("remote"), /*allow_environment_id*/ false),
-        Err(FunctionCallError::RespondToModel(
-            "apply_patch environment selection is unavailable for this turn".to_string(),
-        ))
-    );
-    assert_eq!(
-        require_environment_id(
-            /*parsed_environment_id*/ None, /*allow_environment_id*/ true
-        ),
-        Ok(None)
-    );
-}
-
 #[tokio::test]
 async fn approval_keys_include_move_destination() {
     let tmp = TempDir::new().expect("tmp");
@@ -281,7 +263,13 @@ fn write_permissions_for_paths_skip_dirs_already_writable_under_workspace_root()
         /*exclude_slash_tmp*/ false,
     );
 
-    let permissions = write_permissions_for_paths(&[file_path], &sandbox_policy, &cwd);
+    let permissions = write_permissions_for_paths(
+        &[file_path.into()],
+        &PatchSandboxRoute::Platform(WindowsSandboxLevel::Disabled)
+            .prepare_matching(&sandbox_policy, &local_context(&cwd.into()))
+            .expect("prepare patch matching"),
+    )
+    .expect("derive write permissions");
 
     assert_eq!(permissions, None);
 }
@@ -302,9 +290,14 @@ fn write_permissions_for_paths_keep_dirs_outside_workspace_root() {
         /*exclude_slash_tmp*/ true,
     );
 
-    let permissions = write_permissions_for_paths(&[file_path], &sandbox_policy, &cwd_abs);
-    let expected_outside =
-        dunce::simplified(&outside.canonicalize().expect("canonicalize outside dir")).abs();
+    let permissions = write_permissions_for_paths(
+        &[file_path.into()],
+        &PatchSandboxRoute::Platform(WindowsSandboxLevel::Disabled)
+            .prepare_matching(&sandbox_policy, &local_context(&cwd_abs.into()))
+            .expect("prepare patch matching"),
+    )
+    .expect("derive write permissions");
+    let expected_outside = outside.abs();
 
     assert_eq!(
         permissions
@@ -325,9 +318,13 @@ fn write_permissions_for_paths_do_not_widen_workspace_root_target() {
         /*exclude_tmpdir_env_var*/ true,
         /*exclude_slash_tmp*/ true,
     );
-
-    let permissions =
-        write_permissions_for_paths(std::slice::from_ref(&cwd), &sandbox_policy, &cwd);
+    let permissions = write_permissions_for_paths(
+        &[cwd.clone().into()],
+        &PatchSandboxRoute::Platform(WindowsSandboxLevel::Disabled)
+            .prepare_matching(&sandbox_policy, &local_context(&cwd.into()))
+            .expect("prepare patch matching"),
+    )
+    .expect("derive write permissions");
 
     assert_eq!(permissions, None);
 }
@@ -342,7 +339,43 @@ fn write_permissions_for_paths_do_not_regrant_an_already_writable_parent() {
         FileSystemSandboxEntry::new(file_path.clone().into(), FileSystemAccessMode::Read),
     ]);
 
-    let permissions = write_permissions_for_paths(&[file_path], &sandbox_policy, &cwd);
+    let permissions = write_permissions_for_paths(
+        &[file_path.into()],
+        &PatchSandboxRoute::Platform(WindowsSandboxLevel::Disabled)
+            .prepare_matching(&sandbox_policy, &local_context(&cwd.into()))
+            .expect("prepare patch matching"),
+    )
+    .expect("derive write permissions");
 
     assert_eq!(permissions, None);
+}
+
+#[test]
+fn write_permissions_for_windows_paths_uses_executor_uris() {
+    let cwd = PathUri::parse("file:///C:/workspace").expect("Windows cwd");
+    let context = local_context(&cwd);
+    let policy = FileSystemSandboxPolicy::workspace_write(
+        &[],
+        /*exclude_tmpdir_env_var*/ true,
+        /*exclude_slash_tmp*/ true,
+    );
+    let outside = PathUri::parse("file:///C:/outside/out.txt").expect("outside");
+
+    assert_eq!(
+        write_permissions_for_paths(
+            &[outside],
+            &PatchSandboxRoute::ExecutorManaged
+                .prepare_matching(&policy, &context)
+                .expect("prepare patch matching"),
+        )
+        .expect("derive write permissions")
+        .and_then(|profile| profile.file_system)
+        .map(|permissions| permissions.entries),
+        Some(vec![FileSystemSandboxEntry::new(
+            PathUri::parse("file:///C:/outside")
+                .expect("outside parent")
+                .into(),
+            FileSystemAccessMode::Write,
+        )]),
+    );
 }

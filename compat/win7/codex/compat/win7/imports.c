@@ -85,3 +85,34 @@ LONG WINAPI FindPackagesByPackageFamily(const WCHAR *family, UINT32 filters, UIN
     return ERROR_SUCCESS; /* Windows 7 has no MSIX package registrations. */
 }
 find_packages_fn __imp_FindPackagesByPackageFamily = FindPackagesByPackageFamily;
+
+/* The unpackaged Win7 process has no AppX package identity. */
+typedef LONG (WINAPI *staged_path_fn)(const WCHAR *, UINT32 *, WCHAR *);
+LONG WINAPI GetPackageFullName(HANDLE process, UINT32 *length, WCHAR *name) {
+    package_family_fn fn = (package_family_fn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetPackageFullName");
+    return fn ? fn(process, length, name) : 15700L; /* APPMODEL_ERROR_NO_PACKAGE */
+}
+LONG WINAPI GetStagedPackagePathByFullName(const WCHAR *name, UINT32 *length, WCHAR *path) {
+    staged_path_fn fn = (staged_path_fn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetStagedPackagePathByFullName");
+    return fn ? fn(name, length, path) : ERROR_NOT_SUPPORTED;
+}
+package_family_fn __imp_GetPackageFullName = GetPackageFullName;
+staged_path_fn __imp_GetStagedPackagePathByFullName = GetStagedPackagePathByFullName;
+
+/* Win7 does not provide the API set query or capability SID APIs. */
+typedef BOOL (WINAPI *api_set_fn)(PCSTR);
+typedef BOOL (WINAPI *derive_sids_fn)(LPCWSTR, PSID **, DWORD *, PSID **, DWORD *);
+BOOL WINAPI IsApiSetImplemented(PCSTR contract) {
+    HMODULE mod = GetModuleHandleW(L"kernelbase.dll");
+    api_set_fn fn = mod ? (api_set_fn)GetProcAddress(mod, "IsApiSetImplemented") : NULL;
+    return fn ? fn(contract) : FALSE;
+}
+BOOL WINAPI DeriveCapabilitySidsFromName(LPCWSTR name, PSID **groups, DWORD *ng, PSID **sids, DWORD *ns) {
+    HMODULE mod = GetModuleHandleW(L"kernelbase.dll");
+    derive_sids_fn fn = mod ? (derive_sids_fn)GetProcAddress(mod, "DeriveCapabilitySidsFromName") : NULL;
+    if (fn) return fn(name, groups, ng, sids, ns);
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+api_set_fn __imp_IsApiSetImplemented = IsApiSetImplemented;
+derive_sids_fn __imp_DeriveCapabilitySidsFromName = DeriveCapabilitySidsFromName;

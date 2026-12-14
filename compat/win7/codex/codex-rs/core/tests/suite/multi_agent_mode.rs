@@ -31,7 +31,9 @@ const PROACTIVE_TEXT: &str = "Proactive multi-agent delegation is active.";
 const CUSTOM_MODE_HINT_TEXT: &str = "Use the configured delegation policy.";
 const CATALOG_MODE_HINT_TEXT: &str = "Use the model catalog delegation policy.";
 const CATALOG_EXPLICIT_TEXT: &str = "Use explicit delegation from the model catalog.";
+const CATALOG_PROACTIVE_TEXT: &str = "Use proactive delegation from the model catalog.";
 const SECOND_MODEL_EXPLICIT_TEXT: &str = "Second model explicit mode.";
+const SECOND_MODEL_PROACTIVE_TEXT: &str = "Second model proactive mode.";
 const FIRST_MODEL_ROOT_ROLE_TEXT: &str = "First model root role.";
 const SECOND_MODEL_ROOT_ROLE_TEXT: &str = "Second model root role.";
 const ROOT_USAGE_HINT_TEXT: &str = "Root usage hint.";
@@ -45,18 +47,20 @@ enum ModeHintSource {
 fn set_multi_agent_mode(
     model_info: &mut ModelInfo,
     explicit: &str,
+    proactive: Option<&str>,
     hint_text: Option<&str>,
     root_role: Option<&str>,
 ) {
     if let Some(model_messages) = model_info.model_messages.as_mut() {
         model_messages.multi_agent = Some(MultiAgentMessages {
             role: root_role.map(|root| MultiAgentRoleMessages {
-                root: Some(root.to_string()),
+                root: Some(root.into()),
                 subagent: None,
             }),
             mode: Some(MultiAgentModeMessages {
-                explicit: Some(explicit.to_string()),
-                hint_text: hint_text.map(str::to_string),
+                explicit: Some(explicit.into()),
+                proactive: proactive.map(Into::into),
+                hint_text: hint_text.map(Into::into),
             }),
         });
     }
@@ -125,7 +129,7 @@ async fn submit_turn(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ultra_reasoning_uses_max_and_proactive_mode() -> Result<()> {
+async fn ultra_reasoning_uses_highest_non_ultra_and_proactive_mode() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -145,7 +149,7 @@ async fn ultra_reasoning_uses_max_and_proactive_mode() -> Result<()> {
     let request = response.single_request();
     assert_eq!(
         request.body_json()["reasoning"]["effort"].as_str(),
-        Some("max")
+        Some("xhigh")
     );
     let input = request.input();
     let texts = developer_texts(&input);
@@ -160,10 +164,15 @@ async fn ultra_reasoning_uses_max_and_proactive_mode() -> Result<()> {
     Ok(())
 }
 
-#[test_case(ModeHintSource::ConfiguredHint; "configured hint overrides catalog")]
-#[test_case(ModeHintSource::CatalogHint; "catalog hint overrides reasoning effort")]
+#[test_case(ModeHintSource::ConfiguredHint, false; "configured hint overrides catalog")]
+#[test_case(ModeHintSource::ConfiguredHint, true; "configured hint overrides hosted default")]
+#[test_case(ModeHintSource::CatalogHint, false; "catalog hint overrides reasoning effort")]
+#[test_case(ModeHintSource::CatalogHint, true; "hosted default overrides catalog")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mode_hints_override_reasoning_effort(source: ModeHintSource) -> Result<()> {
+async fn mode_hints_override_reasoning_effort(
+    source: ModeHintSource,
+    disable_native_tools: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -185,13 +194,17 @@ async fn mode_hints_override_reasoning_effort(source: ModeHintSource) -> Result<
             set_multi_agent_mode(
                 model_info,
                 CATALOG_EXPLICIT_TEXT,
+                Some(CATALOG_PROACTIVE_TEXT),
                 Some(CATALOG_MODE_HINT_TEXT),
                 /*root_role*/ None,
             );
         })
-        .with_config(move |config| match source {
-            ModeHintSource::ConfiguredHint => configure_custom_mode_hint(config),
-            ModeHintSource::CatalogHint => configure_multi_agent_v2(config),
+        .with_config(move |config| {
+            match source {
+                ModeHintSource::ConfiguredHint => configure_custom_mode_hint(config),
+                ModeHintSource::CatalogHint => configure_multi_agent_v2(config),
+            }
+            config.multi_agent_v2.disable_native_tools = disable_native_tools;
         })
         .build(&server)
         .await?;
@@ -205,16 +218,34 @@ async fn mode_hints_override_reasoning_effort(source: ModeHintSource) -> Result<
     let second_texts = developer_texts(&second_input);
     let (expected_hint, suppressed_hint) = match source {
         ModeHintSource::ConfiguredHint => (CUSTOM_MODE_HINT_TEXT, CATALOG_MODE_HINT_TEXT),
+        ModeHintSource::CatalogHint if disable_native_tools => (
+            "read the full multi-agent skill using its listed package locator",
+            CATALOG_MODE_HINT_TEXT,
+        ),
         ModeHintSource::CatalogHint => (CATALOG_MODE_HINT_TEXT, CATALOG_EXPLICIT_TEXT),
     };
-    for texts in [&first_texts, &second_texts] {
+    let hosted_default = disable_native_tools && matches!(source, ModeHintSource::CatalogHint);
+    for (index, texts) in [&first_texts, &second_texts].into_iter().enumerate() {
+        let proactive = usize::from(hosted_default && index == 1);
         assert_eq!(
             (
                 count_containing(texts, expected_hint),
+                count_containing(texts, "read the full multi-agent skill"),
                 count_containing(texts, NO_SPAWN_TEXT),
                 count_containing(texts, PROACTIVE_TEXT),
+                count_containing(texts, "using multi-agent tools"),
+                count_containing(texts, "using collaboration tools"),
+                count_containing(texts, CATALOG_PROACTIVE_TEXT),
             ),
-            (1, 0, 0)
+            (
+                1 + proactive,
+                usize::from(disable_native_tools) + proactive,
+                usize::from(hosted_default),
+                proactive,
+                proactive,
+                0,
+                0
+            )
         );
         assert_eq!(count_containing(texts, suppressed_hint), 0);
     }
@@ -222,8 +253,66 @@ async fn mode_hints_override_reasoning_effort(source: ModeHintSource) -> Result<
     Ok(())
 }
 
+#[test_case(ReasoningEffort::Ultra, Some(CATALOG_PROACTIVE_TEXT), Some(CATALOG_PROACTIVE_TEXT); "ultra uses proactive override")]
+#[test_case(ReasoningEffort::High, Some(CATALOG_PROACTIVE_TEXT), Some(CATALOG_EXPLICIT_TEXT); "non ultra ignores proactive override")]
+#[test_case(ReasoningEffort::Ultra, None, Some(PROACTIVE_TEXT); "ultra falls back to built in")]
+#[test_case(ReasoningEffort::Ultra, Some(""), None; "empty proactive suppresses ultra mode")]
+#[test_case(ReasoningEffort::High, Some(""), Some(CATALOG_EXPLICIT_TEXT); "empty proactive leaves non ultra unchanged")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn model_switch_refreshes_catalog_role_and_explicit_mode() -> Result<()> {
+async fn catalog_proactive_mode_is_ultra_only(
+    effort: ReasoningEffort,
+    proactive: Option<&'static str>,
+    expected_hint: Option<&str>,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+    )
+    .await;
+    let test = test_codex()
+        .with_model_info_override("gpt-5.4", move |model_info| {
+            add_ultra_reasoning(model_info);
+            set_multi_agent_mode(
+                model_info,
+                CATALOG_EXPLICIT_TEXT,
+                proactive,
+                /*hint_text*/ None,
+                /*root_role*/ None,
+            );
+        })
+        .with_config(configure_multi_agent_v2)
+        .build_with_auto_env(&server)
+        .await?;
+
+    submit_turn(&test.codex, "hello", Some(effort)).await?;
+
+    let input = response.single_request().input();
+    let texts = developer_texts(&input);
+    assert_eq!(
+        count_containing(&texts, MULTI_AGENT_MODE_OPEN_TAG),
+        usize::from(expected_hint.is_some())
+    );
+    if let Some(expected_hint) = expected_hint {
+        assert_eq!(count_containing(&texts, expected_hint), 1);
+    }
+    assert_eq!(
+        count_containing(&texts, CATALOG_PROACTIVE_TEXT),
+        usize::from(expected_hint == Some(CATALOG_PROACTIVE_TEXT))
+    );
+
+    Ok(())
+}
+
+#[test_case(ReasoningEffort::High, [CATALOG_EXPLICIT_TEXT, SECOND_MODEL_EXPLICIT_TEXT]; "explicit mode")]
+#[test_case(ReasoningEffort::Ultra, [CATALOG_PROACTIVE_TEXT, SECOND_MODEL_PROACTIVE_TEXT]; "proactive mode")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_switch_refreshes_catalog_role_and_mode(
+    effort: ReasoningEffort,
+    expected_hints: [&str; 2],
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -241,17 +330,21 @@ async fn model_switch_refreshes_catalog_role_and_explicit_mode() -> Result<()> {
     .await;
     let test = test_codex()
         .with_model_info_override("gpt-5.2", |model_info| {
+            add_ultra_reasoning(model_info);
             set_multi_agent_mode(
                 model_info,
                 SECOND_MODEL_EXPLICIT_TEXT,
+                Some(SECOND_MODEL_PROACTIVE_TEXT),
                 /*hint_text*/ None,
                 Some(SECOND_MODEL_ROOT_ROLE_TEXT),
             );
         })
         .with_model_info_override("gpt-5.4", |model_info| {
+            add_ultra_reasoning(model_info);
             set_multi_agent_mode(
                 model_info,
                 CATALOG_EXPLICIT_TEXT,
+                Some(CATALOG_PROACTIVE_TEXT),
                 /*hint_text*/ None,
                 Some(FIRST_MODEL_ROOT_ROLE_TEXT),
             );
@@ -259,7 +352,7 @@ async fn model_switch_refreshes_catalog_role_and_explicit_mode() -> Result<()> {
         .with_config(configure_multi_agent_v2)
         .build_with_auto_env(&server)
         .await?;
-    submit_turn(&test.codex, "first model", Some(ReasoningEffort::High)).await?;
+    submit_turn(&test.codex, "first model", Some(effort.clone())).await?;
     core_test_support::submit_thread_settings(
         &test.codex,
         ThreadSettingsOverrides {
@@ -268,7 +361,7 @@ async fn model_switch_refreshes_catalog_role_and_explicit_mode() -> Result<()> {
         },
     )
     .await?;
-    submit_turn(&test.codex, "second model", Some(ReasoningEffort::High)).await?;
+    submit_turn(&test.codex, "second model", Some(effort)).await?;
 
     let requests = responses.requests();
     for (index, request) in requests.iter().enumerate() {
@@ -276,8 +369,8 @@ async fn model_switch_refreshes_catalog_role_and_explicit_mode() -> Result<()> {
         let texts = developer_texts(&input);
         assert_eq!(
             (
-                count_containing(&texts, CATALOG_EXPLICIT_TEXT),
-                count_containing(&texts, SECOND_MODEL_EXPLICIT_TEXT),
+                count_containing(&texts, expected_hints[0]),
+                count_containing(&texts, expected_hints[1]),
                 count_containing(&texts, NO_SPAWN_TEXT),
                 count_containing(&texts, PROACTIVE_TEXT),
             ),
@@ -316,8 +409,14 @@ async fn model_switch_refreshes_catalog_role_and_explicit_mode() -> Result<()> {
     Ok(())
 }
 
+#[test_case(ReasoningEffort::High, false; "explicit mode")]
+#[test_case(ReasoningEffort::Ultra, false; "proactive mode")]
+#[test_case(ReasoningEffort::Ultra, true; "hosted skill guidance only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_configured_mode_hint_emits_no_mode_message() -> Result<()> {
+async fn empty_configured_mode_hint_suppresses_delegation_policy(
+    effort: ReasoningEffort,
+    hosted: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -327,24 +426,36 @@ async fn empty_configured_mode_hint_emits_no_mode_message() -> Result<()> {
     )
     .await;
     let test = test_codex()
-        .with_config(|config| {
+        .with_model_info_override("gpt-5.4", |model_info| {
+            add_ultra_reasoning(model_info);
+            set_multi_agent_mode(
+                model_info,
+                CATALOG_EXPLICIT_TEXT,
+                Some(CATALOG_PROACTIVE_TEXT),
+                Some(CATALOG_MODE_HINT_TEXT),
+                /*root_role*/ None,
+            );
+        })
+        .with_config(move |config| {
             configure_multi_agent_v2(config);
+            config.multi_agent_v2.disable_native_tools = hosted;
             config.multi_agent_v2.multi_agent_mode_hint_text = Some(String::new());
         })
-        .build(&server)
+        .build_with_auto_env(&server)
         .await?;
 
-    submit_turn(&test.codex, "hello", Some(ReasoningEffort::High)).await?;
+    submit_turn(&test.codex, "hello", Some(effort)).await?;
 
     let input = response.single_request().input();
     let texts = developer_texts(&input);
     assert_eq!(
         (
             count_containing(&texts, MULTI_AGENT_MODE_OPEN_TAG),
+            count_containing(&texts, "read the full multi-agent skill"),
             count_containing(&texts, NO_SPAWN_TEXT),
             count_containing(&texts, PROACTIVE_TEXT),
         ),
-        (0, 0, 0)
+        (usize::from(hosted), usize::from(hosted), 0, 0)
     );
 
     Ok(())
@@ -522,7 +633,7 @@ async fn leaving_ultra_after_cold_resume_emits_explicit_mode() -> Result<()> {
                 .as_str()
                 .map(str::to_string),
         ),
-        (Some("max".to_string()), Some("high".to_string()))
+        (Some("xhigh".to_string()), Some("high".to_string()))
     );
     let resumed_input = requests[1].input();
     let texts = developer_texts(&resumed_input);
@@ -539,7 +650,74 @@ async fn leaving_ultra_after_cold_resume_emits_explicit_mode() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ultra_on_multi_agent_v1_uses_max_without_mode_instructions() -> Result<()> {
+async fn disabling_hosted_multi_agent_after_cold_resume_resets_proactive_mode() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let responses = mount_sse_sequence(
+        &server,
+        (1..=2)
+            .map(|index| {
+                sse(vec![
+                    ev_response_created(&format!("resp-{index}")),
+                    ev_completed(&format!("resp-{index}")),
+                ])
+            })
+            .collect(),
+    )
+    .await;
+    let initial = test_codex()
+        .with_model_info_override("gpt-5.4", add_ultra_reasoning)
+        .with_config(|config| {
+            configure_ultra(config);
+            config.multi_agent_v2.disable_native_tools = true;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    submit_turn(&initial.codex, "before resume", /*effort*/ None).await?;
+
+    let mut resume_builder = test_codex()
+        .with_model_info_override("gpt-5.4", add_ultra_reasoning)
+        .with_config(|config| {
+            config.model_reasoning_effort = Some(ReasoningEffort::Ultra);
+            config.multi_agent_v2.disable_native_tools = true;
+            config.agents_enabled = false;
+            config
+                .features
+                .disable(Feature::MultiAgentV2)
+                .expect("test config should allow feature update");
+        });
+    let resumed = resume_builder
+        .restart_with_auto_env(&server, &initial)
+        .await?;
+    drop(initial);
+    submit_turn(&resumed.codex, "after resume", /*effort*/ None).await?;
+
+    let requests = responses.requests();
+    let first_input = requests[0].input();
+    let first_texts = developer_texts(&first_input);
+    assert_eq!(count_containing(&first_texts, PROACTIVE_TEXT), 1);
+    assert_eq!(count_containing(&first_texts, "using multi-agent tools"), 1);
+
+    let resumed_input = requests[1].input();
+    let resumed_texts = developer_texts(&resumed_input);
+    let mut modes = resumed_texts
+        .into_iter()
+        .filter(|text| text.contains(MULTI_AGENT_MODE_OPEN_TAG));
+    assert!(
+        modes
+            .next()
+            .expect("retained mode")
+            .contains(PROACTIVE_TEXT)
+    );
+    assert!(modes.next().expect("reset mode").contains(NO_SPAWN_TEXT));
+    assert_eq!(modes.next(), None);
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_on_multi_agent_v1_uses_highest_non_ultra_without_mode_instructions() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -561,7 +739,7 @@ async fn ultra_on_multi_agent_v1_uses_max_without_mode_instructions() -> Result<
     let request = response.single_request();
     assert_eq!(
         request.body_json()["reasoning"]["effort"].as_str(),
-        Some("max")
+        Some("xhigh")
     );
     let input = request.input();
     let texts = developer_texts(&input);

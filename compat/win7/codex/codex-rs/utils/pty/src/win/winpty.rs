@@ -131,6 +131,7 @@ impl WinPtySession {
         if desktop.is_some_and(|name| name.last() != Some(&0)) {
             bail!("WinPTY desktop name must be NUL terminated");
         }
+        let cwd = resolve_current_directory(&command)?.unwrap_or_else(|| vec![0]);
         let api = api()?;
         let mut issue = ptr::null_mut();
         let cfg = unsafe {
@@ -139,7 +140,6 @@ impl WinPtySession {
         if cfg.is_null() {
             return Err(error(api, issue, "configure WinPTY"));
         }
-        let cwd = resolve_current_directory(&command).unwrap_or_else(|| vec![0]);
         let mut env = build_environment_block(&command);
         if env.len() == 1 {
             env.push(0);

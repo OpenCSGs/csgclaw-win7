@@ -104,3 +104,29 @@ Manager 未保存运行意图时按内置服务的运行意图处理，显式停
 Emoji 验收应让真实模型回复 `👋 😀 ✅ 🚀 🧑‍💻 🇨🇳`，等待 `document.fonts.load('20px "CSGClaw Emoji"', text)` 完成，再检查实际消息截图。
 还应通过 Chromium `CSS.getPlatformFontsForNode` 确认这些字符使用 bundled Noto Color Emoji，而普通中英文继续使用文本字体。
 刷新和重启 App 后须重新检查，不能把临时注入字体的结果算作安装包验收。
+
+## Codex 0.177.4 与共享进程
+
+在隔离的 Win7 SP1 x64 来宾中，使用新建的本地用户目录和独立测试目录。
+从应用构建使用的同一份兼容源码编译 internal/runtime/codex 的 Windows 测试程序。
+执行文件请使用绝对路径，崩溃与进程树测试需要重新拉起测试程序本身。
+CSGCLAW_TEST_CODEX_BINARY 指向本次待测 codex.exe，CSGCLAW_TEST_PREVIOUS_CODEX_BINARY 指向独立目录内的旧版 0.149.1。
+两个目录各自放入相应的 winpty.dll 和 winpty-agent.exe。
+另用同一工具链构建 codex-windows-sandbox 的 win7_pty_probe 示例，并将 CSGCLAW_TEST_CONSOLE_PROBE 指向探针。
+使用本地模拟模型响应，禁止把生产凭据复制到测试机。
+
+- TestSharedNativeConcurrentAgents 同时运行 13 个 Agent，取消一个后检查其余执行及上下文隔离。
+- TestSharedNativeIsolationStopAndRecovery 强制关闭工作中的进程，验证重连、历史恢复及没有自动重放。
+- TestSharedNativePartialRecovery 使一个会话读取失败，验证剩余 12 个可用，修复后重挂。
+- TestSharedNativeLazyMigration 先用旧版生成历史，升级后首次访问才迁移，重启后不得覆盖新记录。
+- TestWindowsWorkspaceSandboxCodexE2E 分别检查工作区权限、取消、超时、宿主崩溃和后台进程。
+- shared_background_stop 使用独立于父控制台但仍在原命令 Job 下的后台服务，确认停止会话前服务存活、停止后回收，且共享宿主 PID 不变。
+- TestWindowsInteractiveCodexToolsE2E 和 TestWindowsReadOnlyCodexToolsE2E 检查交互式命令和只读工具目录。
+
+## 长会话升级
+
+将 tests/session-upgrade/main_windows.go 在旧版和新版业务模块中分别编译为测试程序。
+在全新的测试目录上用旧版程序执行 seed，然后用新版执行 upgrade 和 kill，再用旧版执行 rollback，最后用新版执行 again。
+每次第一个参数是操作名，第二个参数指向同一个独立的测试目录。
+每步均要求退出码为零，历史摘要、线程关系与附件内容一致，强制退出后的已确认消息必须保留。
+禁止对真实用户配置或已有数据目录执行该夹具。

@@ -1,11 +1,13 @@
 use anyhow::Context;
 use anyhow::Result;
+use app_test_support::CLEARED_OPENAI_AUTH_ENV;
 use app_test_support::ChatGptAuthFixture;
 use app_test_support::PathBufExt;
 use app_test_support::TestAppServer;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::to_response;
 use app_test_support::write_chatgpt_auth;
+use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigWarningNotification;
@@ -25,13 +27,23 @@ use codex_app_server_protocol::SandboxPolicy;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::TextPosition;
 use codex_app_server_protocol::TextRange;
+use codex_app_server_protocol::ThreadClosedNotification;
 use codex_app_server_protocol::ThreadHistoryMode;
+use codex_app_server_protocol::ThreadListResponse;
+use codex_app_server_protocol::ThreadMetadataUpdateParams;
+use codex_app_server_protocol::ThreadMetadataUpdateResponse;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::ThreadResumeParams;
+use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadStartedNotification;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadStatusChangedNotification;
+use codex_app_server_protocol::ThreadUnsubscribeParams;
+use codex_app_server_protocol::ThreadUnsubscribeResponse;
 use codex_app_server_protocol::TurnEnvironmentParams;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::UserInput as V2UserInput;
@@ -52,6 +64,7 @@ use serde_json::json;
 use std::path::Path;
 use std::path::PathBuf;
 use tempfile::TempDir;
+use test_case::test_case;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -94,6 +107,148 @@ async fn start_thread_with_model(
 }
 
 #[tokio::test]
+async fn thread_start_reports_actual_daybreak_enrollment() -> Result<()> {
+    #[derive(Debug)]
+    enum Policy {
+        Enabled,
+        Required,
+        Disabled,
+    }
+
+    let responses = create_mock_responses_server_repeating_assistant("Done").await;
+    for policy in [Policy::Enabled, Policy::Required, Policy::Disabled] {
+        let codex_home = TempDir::new()?;
+        let enabled = !matches!(policy, Policy::Disabled);
+        create_config_toml(
+            codex_home.path(),
+            &responses.uri(),
+            "thread_unload_delay_secs = 0",
+            &format!("[features]\ndaybreak_program_propagation = {enabled}"),
+        )?;
+        if matches!(policy, Policy::Required) {
+            std::fs::write(
+                codex_home.path().join("requirements.toml"),
+                "[features]\ndaybreak_program_propagation = true\n",
+            )?;
+        }
+        let mut server = TestAppServer::builder()
+            .with_codex_home(codex_home.path())
+            .with_env_overrides(CLEARED_OPENAI_AUTH_ENV)
+            .with_env_overrides(&[("CODEX_SQLITE_HOME", None)])
+            .build_initialized()
+            .await?;
+        let cases: &[(Option<bool>, bool)] = match policy {
+            Policy::Enabled => &[(None, true), (Some(false), false), (Some(true), true)],
+            Policy::Required => &[(Some(false), true)],
+            Policy::Disabled => &[(Some(true), false)],
+        };
+        for &(requested, expected) in cases {
+            let started = server
+                .start_thread(ThreadStartParams {
+                    thread_source: Some(ThreadSource::User),
+                    daybreak_program_propagation_enrolled: requested,
+                    ..Default::default()
+                })
+                .await?;
+            assert_eq!(
+                started.thread.daybreak_program_propagation_enrolled,
+                Some(expected),
+                "policy {policy:?}, requested {requested:?}"
+            );
+            if !matches!(policy, Policy::Enabled) || requested.is_none() {
+                continue;
+            }
+            let thread_id = started.thread.id;
+            timeout(
+                DEFAULT_READ_TIMEOUT,
+                server.start_turn_and_wait_for_completion(TurnStartParams {
+                    thread_id: thread_id.clone(),
+                    input: vec![V2UserInput::Text {
+                        text: "hello".into(),
+                        text_elements: vec![],
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await??;
+
+            let read = |request_id| ClientRequest::ThreadRead {
+                request_id,
+                params: ThreadReadParams {
+                    thread_id: thread_id.clone(),
+                    include_turns: false,
+                },
+            };
+            let resume = |request_id| ClientRequest::ThreadResume {
+                request_id,
+                params: ThreadResumeParams {
+                    thread_id: thread_id.clone(),
+                    ..Default::default()
+                },
+            };
+            let live: ThreadReadResponse = server.request(read).await?;
+            assert_eq!(
+                live.thread.daybreak_program_propagation_enrolled,
+                Some(expected)
+            );
+            let updated: ThreadMetadataUpdateResponse = server
+                .request(|request_id| ClientRequest::ThreadMetadataUpdate {
+                    request_id,
+                    params: ThreadMetadataUpdateParams {
+                        thread_id: thread_id.clone(),
+                        project_id: None,
+                        git_info: None,
+                        daybreak_enabled: Some(true),
+                    },
+                })
+                .await?;
+            assert_eq!(
+                updated.thread.daybreak_program_propagation_enrolled,
+                Some(expected)
+            );
+            let resumed: ThreadResumeResponse = server.request(resume).await?;
+            assert_eq!(
+                resumed.thread.daybreak_program_propagation_enrolled,
+                Some(expected)
+            );
+            let list_id = server
+                .send_raw_request("thread/list", Some(json!({})))
+                .await?;
+            let list: ThreadListResponse =
+                timeout(DEFAULT_READ_TIMEOUT, server.read_response(list_id)).await??;
+            let listed = list
+                .data
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .context("started thread absent from list")?;
+            assert_eq!(listed.daybreak_program_propagation_enrolled, Some(expected));
+
+            let _: ThreadUnsubscribeResponse = server
+                .request(|request_id| ClientRequest::ThreadUnsubscribe {
+                    request_id,
+                    params: ThreadUnsubscribeParams {
+                        thread_id: thread_id.clone(),
+                    },
+                })
+                .await?;
+            let _: ThreadClosedNotification = timeout(
+                DEFAULT_READ_TIMEOUT,
+                server.read_notification("thread/closed"),
+            )
+            .await??;
+            let stored: ThreadReadResponse = server.request(read).await?;
+            assert_eq!(stored.thread.daybreak_program_propagation_enrolled, None);
+            let cold: ThreadResumeResponse = server.request(resume).await?;
+            assert_eq!(
+                cold.thread.daybreak_program_propagation_enrolled,
+                Some(false)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn thread_start_provider_model_fallback_applies_to_configured_model() -> Result<()> {
     let codex_home = TempDir::new()?;
     std::fs::write(
@@ -114,7 +269,7 @@ model = "gpt-5.4-mini"
         })
         .await?;
 
-    assert_eq!(response.model, "openai.gpt-5.6-sol");
+    assert_eq!(response.model, "openai.gpt-6.3-astra");
     Ok(())
 }
 
@@ -243,9 +398,24 @@ async fn thread_start_provider_model_fallback_uses_bedrock_static_catalog() -> R
         /*allow_provider_model_fallback*/ true,
     )
     .await?;
+    for model in [
+        "openai.gpt-6.1-sol",
+        "openai.gpt-6.3-astra",
+        "openai.gpt-6.2-astra",
+        "openai.gpt-6.2-sol",
+        "openai.gpt-6.1-terra",
+        "openai.gpt-6-sol",
+        "openai.gpt-6-luna",
+        "openai.gpt-5.6-sol",
+    ] {
+        let response =
+            start_thread_with_model(&mut mcp, model, /*allow_provider_model_fallback*/ true)
+                .await?;
+        assert_eq!(response.model, model);
+    }
     let supported_with_fallback = start_thread_with_model(
         &mut mcp,
-        "openai.gpt-5.4",
+        "openai.gpt-5.5",
         /*allow_provider_model_fallback*/ true,
     )
     .await?;
@@ -262,7 +432,7 @@ async fn thread_start_provider_model_fallback_uses_bedrock_static_catalog() -> R
             supported_with_fallback.model,
             unsupported_without_fallback.model,
         ],
-        vec!["openai.gpt-5.6-sol", "openai.gpt-5.4", "gpt-5.4-mini"]
+        vec!["openai.gpt-6.3-astra", "openai.gpt-5.5", "gpt-5.4-mini"]
     );
     Ok(())
 }
@@ -280,7 +450,24 @@ async fn thread_start_bedrock_runtime_prefers_global_cross_region_models() -> Re
         .build_initialized()
         .await?;
 
-    for model in ["global.openai.gpt-5.6-sol", "us.openai.gpt-5.6-sol"] {
+    for model in [
+        "global.openai.gpt-6.1-sol",
+        "us.openai.gpt-6.1-sol",
+        "global.openai.gpt-6.3-astra",
+        "us.openai.gpt-6.3-astra",
+        "global.openai.gpt-6.2-astra",
+        "us.openai.gpt-6.2-astra",
+        "global.openai.gpt-6.2-sol",
+        "us.openai.gpt-6.2-sol",
+        "global.openai.gpt-6.1-terra",
+        "us.openai.gpt-6.1-terra",
+        "global.openai.gpt-6-sol",
+        "us.openai.gpt-6-sol",
+        "global.openai.gpt-6-luna",
+        "us.openai.gpt-6-luna",
+        "global.openai.gpt-5.6-sol",
+        "us.openai.gpt-5.6-sol",
+    ] {
         let response =
             start_thread_with_model(&mut mcp, model, /*allow_provider_model_fallback*/ true)
                 .await?;
@@ -293,7 +480,7 @@ async fn thread_start_bedrock_runtime_prefers_global_cross_region_models() -> Re
         /*allow_provider_model_fallback*/ true,
     )
     .await?;
-    assert_eq!(response.model, "global.openai.gpt-5.6-sol");
+    assert_eq!(response.model, "global.openai.gpt-6.3-astra");
 
     Ok(())
 }
@@ -320,12 +507,75 @@ async fn thread_start_provider_model_fallback_ignores_dynamic_catalog() -> Resul
 }
 
 #[tokio::test]
+async fn thread_start_defaults_to_manual_review_and_respects_auto_review_override() -> Result<()> {
+    let mut server = TestAppServer::builder()
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let params = ThreadStartParams {
+        permissions: Some(":workspace".to_string()),
+        ..Default::default()
+    };
+    let default = server.start_thread(params.clone()).await?;
+    let auto_review = server
+        .start_thread(ThreadStartParams {
+            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+            ..params
+        })
+        .await?;
+    assert_eq!(
+        (default.approvals_reviewer, auto_review.approvals_reviewer),
+        (ApprovalsReviewer::User, ApprovalsReviewer::AutoReview)
+    );
+    assert_eq!(default.approval_policy, auto_review.approval_policy);
+    assert_eq!(default.sandbox, auto_review.sandbox);
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_start_defaults_to_manual_review_without_writable_workspace_roots() -> Result<()> {
+    let mut server = TestAppServer::builder()
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let profile = json!({ "filesystem": { ":root": "read", ":workspace_roots": "write" } });
+    // An explicit test environment would supply its own workspace roots.
+    let response: ThreadStartResponse = server
+        .request(|request_id| ClientRequest::ThreadStart {
+            request_id,
+            params: ThreadStartParams {
+                config: Some([("permissions".into(), json!({ "dev": profile }))].into()),
+                permissions: Some("dev".into()),
+                runtime_workspace_roots: Some(Vec::new()),
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    assert_eq!(
+        (response.sandbox, response.approvals_reviewer),
+        (
+            codex_app_server_protocol::SandboxPolicy::ReadOnly {
+                network_access: false,
+            },
+            ApprovalsReviewer::User,
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn thread_start_creates_thread_and_emits_started() -> Result<()> {
     // Provide a mock server and config so model wiring is valid.
     let server = create_mock_responses_server_repeating_assistant("Done").await;
 
     let codex_home = TempDir::new()?;
-    create_config_toml_without_approval_policy(codex_home.path(), &server.uri())?;
+    create_config_toml(
+        codex_home.path(),
+        &server.uri(),
+        "sandbox_mode = \"read-only\"\nmodel_reasoning_effort = \"high\"",
+        "",
+    )?;
 
     // Start server and initialize.
     let mut mcp = TestAppServer::builder()
@@ -338,6 +588,7 @@ async fn thread_start_creates_thread_and_emits_started() -> Result<()> {
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             model: Some("gpt-5.2".to_string()),
             thread_source: Some(ThreadSource::User),
+            service_name: Some("codex_work_desktop".to_string()),
             ..Default::default()
         })
         .await?;
@@ -364,6 +615,10 @@ async fn thread_start_creates_thread_and_emits_started() -> Result<()> {
         "new threads should start with an empty preview"
     );
     assert_eq!(model_provider, "mock_provider");
+    assert_eq!(
+        (thread.model.as_deref(), thread.reasoning_effort.clone()),
+        (Some("gpt-5.2"), Some(ReasoningEffort::High))
+    );
     assert!(
         thread.created_at > 0,
         "created_at should be a positive UNIX timestamp"
@@ -374,6 +629,7 @@ async fn thread_start_creates_thread_and_emits_started() -> Result<()> {
     );
     assert_eq!(thread.status, ThreadStatus::Idle);
     assert_eq!(thread.thread_source, Some(ThreadSource::User));
+    assert_eq!(thread.originator.as_deref(), Some("codex_work_desktop"));
     let thread_path = thread.path.clone().expect("thread path should be present");
     assert!(thread_path.is_absolute(), "thread path should be absolute");
     assert!(
@@ -408,8 +664,8 @@ async fn thread_start_creates_thread_and_emits_started() -> Result<()> {
     );
     assert_eq!(
         thread_json.get("historyMode").and_then(Value::as_str),
-        Some("legacy"),
-        "new threads should serialize `historyMode: legacy`"
+        Some("paginated"),
+        "durable threads should default to `historyMode: paginated` when supported"
     );
     assert_eq!(
         thread_json.get("threadSource").and_then(Value::as_str),
@@ -518,10 +774,26 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
         .build_initialized()
         .await?;
 
+    let invalid_id = mcp
+        .send_thread_start_request(ThreadStartParams {
+            runtime_workspace_roots: Some(vec![
+                codex_utils_path_uri::LegacyAppPathString::from_string("relative"),
+            ]),
+            ..Default::default()
+        })
+        .await?;
+    let invalid = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(invalid_id)),
+    )
+    .await??;
+    assert_eq!(invalid.error.code, INVALID_REQUEST_ERROR_CODE);
+    assert!(invalid.error.message.contains("runtimeWorkspaceRoots"));
+
     let req_id = mcp
         .send_thread_start_request(ThreadStartParams {
             cwd: Some(cwd.to_string_lossy().to_string()),
-            runtime_workspace_roots: Some(vec![extra_root.abs()]),
+            runtime_workspace_roots: Some(vec![extra_root.abs().into()]),
             sandbox: Some(SandboxMode::WorkspaceWrite),
             ..Default::default()
         })
@@ -534,8 +806,8 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
         ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(req_id)).await??;
 
-    assert_eq!(response_cwd, cwd.abs());
-    assert_eq!(runtime_workspace_roots, vec![extra_root.abs()]);
+    assert_eq!(response_cwd, cwd.abs().into());
+    assert_eq!(runtime_workspace_roots, vec![extra_root.abs().into()]);
     #[cfg(windows)]
     let _ = sandbox;
     #[cfg(not(windows))]
@@ -544,7 +816,7 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
             panic!("expected workspace-write sandbox");
         };
         assert!(
-            writable_roots.contains(&extra_root.abs().canonicalize()?),
+            writable_roots.contains(&extra_root.abs().canonicalize()?.into()),
             "legacy sandbox projection should include the runtime workspace root"
         );
     }
@@ -555,7 +827,7 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
     environment.runtime_workspace_roots = Some(vec![environment_root.abs().into()]);
     let req_id = mcp
         .send_thread_start_request(ThreadStartParams {
-            runtime_workspace_roots: Some(vec![extra_root.abs()]),
+            runtime_workspace_roots: Some(vec![extra_root.abs().into()]),
             environments: Some(vec![environment]),
             sandbox: Some(SandboxMode::WorkspaceWrite),
             ..Default::default()
@@ -566,7 +838,7 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
         sandbox,
         ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(req_id)).await??;
-    assert_eq!(runtime_workspace_roots, vec![environment_root.abs()]);
+    assert_eq!(runtime_workspace_roots, vec![environment_root.abs().into()]);
     #[cfg(windows)]
     let _ = sandbox;
     #[cfg(not(windows))]
@@ -575,7 +847,7 @@ async fn thread_start_accepts_absolute_runtime_workspace_roots() -> Result<()> {
             panic!("expected workspace-write sandbox");
         };
         assert!(
-            writable_roots.contains(&environment_root.abs().canonicalize()?),
+            writable_roots.contains(&environment_root.abs().canonicalize()?.into()),
             "legacy sandbox projection should include the environment workspace root"
         );
     }
@@ -615,7 +887,7 @@ async fn thread_start_excludes_profile_workspace_roots_from_runtime_workspace_ro
 
     assert_eq!(
         runtime_workspace_roots,
-        vec![cwd.path().to_path_buf().abs()]
+        vec![cwd.path().to_path_buf().abs().into()]
     );
 
     Ok(())
@@ -920,8 +1192,9 @@ fn normalize_path_for_comparison(path: impl AsRef<Path>) -> PathBuf {
     path.as_ref().to_path_buf()
 }
 
+#[test_case("codex_work_desktop")]
 #[tokio::test]
-async fn thread_start_tracks_thread_initialized_analytics() -> Result<()> {
+async fn thread_start_tracks_thread_initialized_analytics(originator: &str) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
 
     let codex_home = TempDir::new()?;
@@ -937,7 +1210,7 @@ async fn thread_start_tracks_thread_initialized_analytics() -> Result<()> {
     let ThreadStartResponse { thread, .. } = mcp
         .start_thread(ThreadStartParams {
             thread_source: Some(ThreadSource::User),
-            service_name: Some("codex_work_desktop".to_string()),
+            service_name: Some(originator.to_string()),
             ..Default::default()
         })
         .await?;
@@ -949,7 +1222,7 @@ async fn thread_start_tracks_thread_initialized_analytics() -> Result<()> {
         event,
         &thread.id,
         &thread.session_id,
-        "codex_work_desktop",
+        originator,
         "mock-model",
         "new",
         "user",
@@ -1097,6 +1370,7 @@ async fn thread_start_ephemeral_remains_pathless() -> Result<()> {
         thread.ephemeral,
         "ephemeral threads should be marked explicitly"
     );
+    assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
     assert_eq!(
         thread.path, None,
         "ephemeral threads should not expose a path"
@@ -1308,7 +1582,9 @@ async fn thread_start_emits_mcp_server_status_updated_notifications() -> Result<
         McpServerStatusUpdatedNotification {
             thread_id: Some(start_response.thread.id.clone()),
             name: "optional_broken".to_string(),
+            environment_id: None,
             status: McpServerStartupState::Starting,
+            duration_ms: None,
             error: None,
             failure_reason: None,
         }
@@ -1343,6 +1619,7 @@ async fn thread_start_emits_mcp_server_status_updated_notifications() -> Result<
     assert_eq!(failed.thread_id, Some(start_response.thread.id));
     assert_eq!(failed.name, "optional_broken");
     assert_eq!(failed.status, McpServerStartupState::Failed);
+    assert!(failed.duration_ms.is_some());
     assert_eq!(failed.failure_reason, None);
     assert!(
         failed
@@ -1404,8 +1681,12 @@ async fn thread_start_does_not_wait_for_optional_http_mcp_auth_discovery() -> Re
     Ok(())
 }
 
+#[test_case("thread/start"; "thread_start")]
+#[test_case("model/list"; "model_list")]
 #[tokio::test]
-async fn thread_start_surfaces_cloud_config_bundle_load_errors() -> Result<()> {
+async fn config_requests_surface_cloud_config_bundle_load_errors(
+    request_method: &str,
+) -> Result<()> {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/backend-api/wham/config/bundle"))
@@ -1446,6 +1727,8 @@ async fn thread_start_surfaces_cloud_config_bundle_load_errors() -> Result<()> {
     let refresh_token_url = format!("{}/oauth/token", server.uri());
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        // Startup falls back to defaults after the 401 and ignores config.toml.
+        .with_args(&["-c", &format!("chatgpt_base_url={chatgpt_base_url:?}")])
         .with_env_overrides(&[
             ("OPENAI_API_KEY", None),
             (
@@ -1456,9 +1739,13 @@ async fn thread_start_surfaces_cloud_config_bundle_load_errors() -> Result<()> {
         .build_initialized()
         .await?;
 
-    let req_id = mcp
-        .send_thread_start_request_with_auto_env(ThreadStartParams::default())
-        .await?;
+    let req_id = if request_method == "thread/start" {
+        mcp.send_thread_start_request_with_auto_env(ThreadStartParams::default())
+            .await?
+    } else {
+        mcp.send_raw_request(request_method, Some(json!({})))
+            .await?
+    };
 
     let err: JSONRPCError = timeout(
         DEFAULT_READ_TIMEOUT,
@@ -1612,6 +1899,9 @@ required = true
         .request(|request_id| ClientRequest::McpServerStatusList {
             request_id,
             params: ListMcpServerStatusParams {
+                connector_id: None,
+                environment_id: None,
+                server_name: None,
                 cursor: None,
                 limit: None,
                 detail: Some(McpServerStatusDetail::ToolsAndAuthOnly),
@@ -1682,6 +1972,50 @@ async fn thread_start_with_nested_git_cwd_respects_effective_permissions_for_pro
 }
 
 #[tokio::test]
+async fn thread_start_projectless_does_not_preapprove_later_project_config() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    create_config_toml_without_approval_policy(codex_home.path(), &server.uri())?;
+    let workspace = TempDir::new()?;
+    let config_path = codex_home.path().join("config.toml");
+    let config_before = std::fs::read_to_string(&config_path)?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    let response = mcp
+        .start_thread(ThreadStartParams {
+            cwd: Some(workspace.path().display().to_string()),
+            sandbox: Some(SandboxMode::DangerFullAccess),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(
+        response.sandbox,
+        codex_app_server_protocol::SandboxPolicy::DangerFullAccess
+    );
+    assert_eq!(std::fs::read_to_string(&config_path)?, config_before);
+
+    let project_config_dir = workspace.path().join(".codex");
+    std::fs::create_dir(&project_config_dir)?;
+    std::fs::write(
+        project_config_dir.join("config.toml"),
+        "model_reasoning_effort = \"high\"\n",
+    )?;
+    let response = mcp
+        .start_thread(ThreadStartParams {
+            cwd: Some(workspace.path().display().to_string()),
+            sandbox: Some(SandboxMode::ReadOnly),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(response.reasoning_effort, None);
+    assert_eq!(std::fs::read_to_string(&config_path)?, config_before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn thread_start_with_read_only_sandbox_does_not_persist_project_trust() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
 
@@ -1689,6 +2023,7 @@ async fn thread_start_with_read_only_sandbox_does_not_persist_project_trust() ->
     create_config_toml_without_approval_policy(codex_home.path(), &server.uri())?;
 
     let workspace = TempDir::new()?;
+    std::fs::create_dir(workspace.path().join(".codex"))?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -1716,6 +2051,7 @@ async fn thread_start_preserves_untrusted_project_trust() -> Result<()> {
     create_config_toml_without_approval_policy(codex_home.path(), &server.uri())?;
 
     let workspace = TempDir::new()?;
+    std::fs::create_dir(workspace.path().join(".codex"))?;
     let config_path = codex_home.path().join("config.toml");
     let workspace_key = workspace.path().display().to_string();
     let mut config_toml =

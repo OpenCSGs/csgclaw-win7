@@ -22,6 +22,8 @@ Release 包含安装包、逐目标 SHA-256 校验表、Win7 构建记录及麒�
 
 Win7 使用 `ci-lock.json` 中指定的独立运行时依赖 Release，不从 `latest` 或普通 Windows Codex 包替代。
 下载压缩包后先验证 SHA-256，再逐个验证 `sources.lock.json` 中的运行时文件哈希和大小。
+本地验收可设置 CSGCLAW_WIN7_RUNTIME_ARCHIVE 指向与 ci-lock.json 摘要一致的归档，压缩包和内部文件均需通过校验。
+公开 CI 构建前必须将相同归档发布至依赖 Release，仓库内只有校验值，不包含二进制。
 Go SDK 同样按平台校验归档哈希及 Win7 源码指纹。
 缓存只保存下载归档，使用前重新校验，再生成构建目录。
 更新定制运行时必须先完成 Win7 原生验收，再发布新的依赖资产并更新锁定记录。

@@ -1,0 +1,68 @@
+--- a/internal/runtime/codex/win7_sandbox_windows_test.go
++++ b/internal/runtime/codex/win7_sandbox_windows_test.go
+@@ -14,6 +14,7 @@
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"syscall"
+ 	"testing"
+ 	"time"
+ 
+@@ -49,6 +50,11 @@
+ 	}
+ 	child := exec.Command(os.Args[0], "-test.run=^TestWin7SandboxHelper$")
+ 	child.Env = append(os.Environ(), "CSGCLAW_WIN7_E2E_HELPER=child")
++	if mode == "background_stop" {
++		// A server is independent of the client console. Keep it in the same
++		// command Job, but do not let console teardown deliver CTRL_CLOSE_EVENT.
++		child.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP}
++	}
+ 	if err := child.Start(); err != nil {
+ 		fmt.Println(err)
+ 		os.Exit(5)
+@@ -71,8 +77,13 @@
+ 	if binary == "" {
+ 		t.Skip("set CSGCLAW_TEST_CODEX_BINARY for native Windows lifecycle verification")
+ 	}
+-	for _, mode := range []string{"work", "cancel", "timeout", "background_stop", "owner_crash"} {
++	for _, mode := range []string{"work", "cancel", "timeout", "background_stop", "shared_background_stop", "owner_crash"} {
+ 		t.Run(mode, func(t *testing.T) {
++			shared := mode == "shared_background_stop"
++			mode := mode
++			if shared {
++				mode = "background_stop"
++			}
+ 			home := t.TempDir()
+ 			t.Setenv("HOME", home)
+ 			t.Setenv("CODEX_HOME", filepath.Join(home, "host"))
+@@ -186,7 +197,11 @@
+ 			defer provider.Close()
+ 			profile := agentruntime.Profile{Provider: "api", ModelID: "win7-native", BaseURL: provider.URL + "/v1", APIKey: "local-test-fixture"}
+ 			agentHome := filepath.Join(home, "agent")
+-			rt := New(Dependencies{EventSink: NewEventSink(), BinaryProvider: fakeBinaryProvider{path: binary}, AgentHome: func(string) (string, error) { return agentHome, nil }, ResolveAgent: func(agentruntime.Handle) (AgentRef, error) {
++			var sharedHome string
++			if shared {
++				sharedHome = filepath.Join(home, "shared")
++			}
++			rt := New(Dependencies{SharedHome: sharedHome, EventSink: NewEventSink(), BinaryProvider: fakeBinaryProvider{path: binary}, AgentHome: func(string) (string, error) { return agentHome, nil }, ResolveAgent: func(agentruntime.Handle) (AgentRef, error) {
+ 				return AgentRef{ID: "win7-agent", Name: "win7-agent", Profile: profile, RuntimeOptions: map[string]any{"memory_mode": "disabled"}}, nil
+ 			}})
+ 			defer rt.Close()
+@@ -309,7 +324,16 @@
+ 				if state, e := windows.WaitForSingleObject(children[len(children)-1], 0); e != nil || state != uint32(windows.WAIT_TIMEOUT) {
+ 					t.Fatalf("background child was not preserved: %d %v", state, e)
+ 				}
+-				if err := rt.Close(); err != nil {
++				if shared {
++					before := rt.AppServerStatus()
++					if _, err := rt.Stop(ctx, agentruntime.Handle{RuntimeID: h.RuntimeID}); err != nil {
++						t.Fatal(err)
++					}
++					after := rt.AppServerStatus()
++					if before.PID <= 0 || after.PID != before.PID || after.Agents != 0 || after.Restarts != before.Restarts {
++						t.Fatalf("logical stop replaced host or leaked session: %+v / %+v", before, after)
++					}
++				} else if err := rt.Close(); err != nil {
+ 					t.Fatal(err)
+ 				}
+ 			}

@@ -1,5 +1,6 @@
 use crate::context::ContextualUserFragment;
 use crate::context::CurrentTimeReminder;
+use crate::context::CurrentTimeUnavailable;
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
@@ -8,6 +9,8 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+use codex_code_mode::CodeModeToolResult;
+use codex_features::Feature;
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiNamespace;
@@ -15,7 +18,6 @@ use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
-use serde_json::Value as JsonValue;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -25,8 +27,8 @@ const TOOL_NAME: &str = "curr_time";
 struct CurrentTimeOutput(CurrentTimeReminder);
 
 impl ToolOutput for CurrentTimeOutput {
-    fn log_preview(&self) -> String {
-        self.0.body()
+    fn log_output(&self) -> String {
+        self.0.body().into_text().unwrap_or_default()
     }
 
     fn success_for_logging(&self) -> bool {
@@ -34,13 +36,14 @@ impl ToolOutput for CurrentTimeOutput {
     }
 
     fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        FunctionToolOutput::from_text(self.0.body(), Some(true)).to_response_item(call_id, payload)
+        FunctionToolOutput::from_content(vec![self.0.body().into()], Some(true))
+            .to_response_item(call_id, payload)
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        json!({
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
+        CodeModeToolResult::from(json!({
             "current_time": self.0.formatted_time(),
-        })
+        }))
     }
 }
 
@@ -49,6 +52,10 @@ pub struct CurrentTimeHandler;
 impl ToolExecutor<ToolInvocation> for CurrentTimeHandler {
     fn tool_name(&self) -> ToolName {
         ToolName::namespaced(NAMESPACE, TOOL_NAME)
+    }
+
+    fn supports_parallel_tool_calls(&self) -> bool {
+        true
     }
 
     fn spec(&self) -> ToolSpec {
@@ -75,7 +82,7 @@ impl ToolExecutor<ToolInvocation> for CurrentTimeHandler {
                     },
                     "required": ["current_time"],
                     "additionalProperties": false
-                })),
+                }).into()),
             })],
         })
     }
@@ -93,9 +100,22 @@ impl ToolExecutor<ToolInvocation> for CurrentTimeHandler {
                 .services
                 .time_provider
                 .current_time(invocation.session.thread_id)
-                .await
                 .map_err(|err| {
-                    FunctionCallError::Fatal(format!("failed to read current time: {err:#}"))
+                    if invocation
+                        .turn
+                        .config
+                        .features
+                        .enabled(Feature::NonfatalClockReadErrors)
+                    {
+                        tracing::error!(
+                            thread_id = %invocation.session.thread_id,
+                            turn_id = %invocation.turn.sub_id,
+                            "failed to read current time for the clock tool; the clock provider may be stalled"
+                        );
+                        FunctionCallError::RespondToModel(CurrentTimeUnavailable::MESSAGE.to_string())
+                    } else {
+                        FunctionCallError::Fatal(format!("failed to read current time: {err:#}"))
+                    }
                 })?;
             Ok(boxed_tool_output(CurrentTimeOutput(
                 CurrentTimeReminder::new(current_time),
@@ -104,4 +124,8 @@ impl ToolExecutor<ToolInvocation> for CurrentTimeHandler {
     }
 }
 
-impl CoreToolRuntime for CurrentTimeHandler {}
+impl CoreToolRuntime for CurrentTimeHandler {
+    fn is_builtin_control_tool(&self) -> bool {
+        true
+    }
+}

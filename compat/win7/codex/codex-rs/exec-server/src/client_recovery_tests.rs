@@ -37,13 +37,31 @@ fn registry_recovery_retry_delay_exponentially_backs_off_and_caps() {
 
 #[test]
 fn recovery_retries_transient_registry_errors() {
-    let error = registry_error(http::StatusCode::TOO_MANY_REQUESTS, /*code*/ None);
+    for status in [
+        http::StatusCode::REQUEST_TIMEOUT,
+        http::StatusCode::TOO_MANY_REQUESTS,
+        http::StatusCode::INTERNAL_SERVER_ERROR,
+        http::StatusCode::BAD_GATEWAY,
+        http::StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let error = registry_error(status, /*code*/ None);
+
+        assert!(is_retryable_registry_error(&error));
+        assert!(is_retryable_recovery_error(&error));
+        assert!(is_retryable_recovery_error(
+            &ExecServerError::ConnectionAttempt(Arc::new(error))
+        ));
+    }
+}
+
+#[test]
+fn recovery_retries_registry_request_timeouts() {
+    let error = ExecServerError::EnvironmentRegistryRequest(
+        codex_http_client::RouteAwareRequestError::Timeout,
+    );
 
     assert!(is_retryable_registry_error(&error));
     assert!(is_retryable_recovery_error(&error));
-    assert!(is_retryable_recovery_error(
-        &ExecServerError::ConnectionAttempt(Arc::new(error))
-    ));
 }
 
 #[test]
@@ -199,6 +217,16 @@ fn recovery_rejects_output_at_closed_sequence() {
     );
 }
 
+#[test]
+fn pending_close_reports_exit_before_replay() {
+    let state = SessionState::new(/*recoverable*/ true);
+    let published = state
+        .publish_ordered_event(ExecProcessEvent::Closed { seq: 4 })
+        .expect("close should be buffered while earlier events are missing");
+    assert!(!published);
+    assert!(state.events.exit_reported());
+}
+
 #[tokio::test]
 async fn recovery_adds_sandbox_denial_to_pending_exit_event() {
     let state = SessionState::new(/*recoverable*/ true);
@@ -211,6 +239,7 @@ async fn recovery_adds_sandbox_denial_to_pending_exit_event() {
             })
             .expect("pending exit should fit within reorder limits")
     );
+    assert!(state.events.exit_reported());
 
     state
         .recover_events(ReadResponse {

@@ -5,6 +5,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::time::Duration;
+use std::time::Instant;
 
 use codex_exec_server::HttpHeader;
 use codex_exec_server::HttpRedirectPolicy;
@@ -49,7 +50,14 @@ struct CapturedHttpRequest {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_server_http_request_buffers_response_body() -> anyhow::Result<()> {
     // Phase 1: start exec-server and complete the JSON-RPC handshake.
-    let mut server = exec_server().await?;
+    let mut server = exec_server_with_env(
+        [
+            ("NODE_REPL_AUTH_TOKEN", "executor-token"),
+            ("LINEAR_API_KEY", "linear-token"),
+        ],
+        &[],
+    )
+    .await?;
     initialize_exec_server(&mut server).await?;
 
     // Phase 2: start a local HTTP peer and ask exec-server to POST to it.
@@ -61,10 +69,23 @@ async fn exec_server_http_request_buffers_response_body() -> anyhow::Result<()> 
             serde_json::to_value(HttpRequestParams {
                 method: "POST".to_string(),
                 url,
-                headers: vec![HttpHeader {
-                    name: "x-codex-test".to_string(),
-                    value: "buffered".to_string(),
-                }],
+                headers: vec![
+                    HttpHeader {
+                        name: "x-codex-test".to_string(),
+                        value: "buffered".to_string(),
+                        value_env_var: None,
+                    },
+                    HttpHeader {
+                        name: "authorization".to_string(),
+                        value: "Bearer ".to_string(),
+                        value_env_var: Some("NODE_REPL_AUTH_TOKEN".to_string()),
+                    },
+                    HttpHeader {
+                        name: "x-linear-authorization".to_string(),
+                        value: "Bearer ".to_string(),
+                        value_env_var: Some("LINEAR_API_KEY".to_string()),
+                    },
+                ],
                 body: Some(b"request-body".to_vec().into()),
                 timeout_ms: Some(5_000),
                 redirect_policy: HttpRedirectPolicy::Follow,
@@ -81,11 +102,18 @@ async fn exec_server_http_request_buffers_response_body() -> anyhow::Result<()> 
         (
             captured.request_line.as_str(),
             captured.headers.get("x-codex-test").map(String::as_str),
+            captured.headers.get("authorization").map(String::as_str),
+            captured
+                .headers
+                .get("x-linear-authorization")
+                .map(String::as_str),
             captured.body.as_slice(),
         ),
         (
             "POST /mcp?case=buffered HTTP/1.1",
             Some("buffered"),
+            Some("Bearer executor-token"),
+            Some("Bearer linear-token"),
             b"request-body".as_slice(),
         )
     );
@@ -107,6 +135,72 @@ async fn exec_server_http_request_buffers_response_body() -> anyhow::Result<()> 
             response.body.into_inner(),
         ),
         (201, Some("buffered".to_string()), b"response-body".to_vec(),)
+    );
+
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_server_http_request_rejects_protected_environment_headers() -> anyhow::Result<()> {
+    let mut server = exec_server_with_env(
+        [(
+            "CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN",
+            "executor-internal-token",
+        )],
+        &[],
+    )
+    .await?;
+    initialize_exec_server(&mut server).await?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    for (index, env_var) in [
+        "CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN",
+        "codex_exec_server_noise_auth_token",
+        "OPENAI_API_KEY",
+        "CODEX_GUARDIAN_DECISIONS_API_KEY",
+        "codex_guardian_decisions_api_key",
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_CONNECTORS_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "OPENAI_IDENTITY_TOKEN_FILE",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request_id = server
+            .send_request(
+                "http/request",
+                serde_json::to_value(HttpRequestParams {
+                    method: "GET".to_string(),
+                    url: format!("http://{}/mcp", listener.local_addr()?),
+                    headers: vec![HttpHeader {
+                        name: "authorization".to_string(),
+                        value: "Bearer ".to_string(),
+                        value_env_var: Some(env_var.to_string()),
+                    }],
+                    body: None,
+                    timeout_ms: Some(5_000),
+                    redirect_policy: HttpRedirectPolicy::Follow,
+                    request_id: format!("protected-header-request-{index}"),
+                    stream_response: false,
+                })?,
+            )
+            .await?;
+        let error = wait_for_error_response(&mut server, request_id).await?;
+        assert_eq!(error.code, -32602);
+        assert_eq!(
+            error.message,
+            format!(
+                "http/request header authorization cannot use executor environment variable {env_var}"
+            )
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
     );
 
     server.shutdown().await?;
@@ -417,6 +511,7 @@ async fn exec_server_http_request_streams_response_body_notifications() -> anyho
                 headers: vec![HttpHeader {
                     name: "accept".to_string(),
                     value: "text/event-stream".to_string(),
+                    value_env_var: None,
                 }],
                 body: None,
                 timeout_ms: Some(5_000),
@@ -569,7 +664,16 @@ async fn exec_server_http_request_rejects_duplicate_stream_request_ids() -> anyh
 /// an explicit short timeout still fails the same delayed response.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_server_http_request_honors_optional_timeout() -> anyhow::Result<()> {
-    let mut server = exec_server().await?;
+    const REQUEST_TIMEOUT_MS: u64 = 10;
+    const RESPONSE_DELAY: Duration = Duration::from_millis(REQUEST_TIMEOUT_MS * 10);
+
+    let executor_log = tempfile::NamedTempFile::new()?;
+    let helper_paths = common::exec_server::test_codex_helper_paths()?;
+    let mut command = tokio::process::Command::new(helper_paths.codex_exe);
+    command.args(["exec-server", "--listen", "ws://127.0.0.1:0"]);
+    command.env("RUST_LOG", "codex_exec_server::client::http_client=warn");
+    let mut server =
+        ExecServerHarness::start_with_stderr(command, executor_log.reopen()?.into()).await?;
     initialize_exec_server(&mut server).await?;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -595,7 +699,7 @@ async fn exec_server_http_request_honors_optional_timeout() -> anyhow::Result<()
 
     let captured = accept_http_request(&listener).await?;
     let delayed_response = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(RESPONSE_DELAY).await;
         respond_with_status_and_headers(captured.stream, "200 OK", &[], b"slow-success").await
     });
     let response: HttpRequestResponse =
@@ -603,6 +707,7 @@ async fn exec_server_http_request_honors_optional_timeout() -> anyhow::Result<()
     assert_eq!(response.body.into_inner(), b"slow-success".to_vec());
     delayed_response.await??;
 
+    let started_at = Instant::now();
     let timeout_request_id = server
         .send_request(
             "http/request",
@@ -611,7 +716,7 @@ async fn exec_server_http_request_honors_optional_timeout() -> anyhow::Result<()
                 url: delayed_url,
                 headers: Vec::new(),
                 body: None,
-                timeout_ms: Some(10),
+                timeout_ms: Some(REQUEST_TIMEOUT_MS),
                 redirect_policy: HttpRedirectPolicy::Follow,
                 request_id: "buffered-request".to_string(),
                 stream_response: false,
@@ -619,23 +724,46 @@ async fn exec_server_http_request_honors_optional_timeout() -> anyhow::Result<()
         )
         .await?;
 
-    let captured = accept_http_request(&listener).await?;
-    let delayed_timeout_response = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    // The deadline covers connecting and sending headers. Drive the peer alongside
+    // the RPC so a timeout can complete even if no request reaches the listener.
+    let delayed_timeout_response = async {
+        let captured = accept_http_request(&listener).await?;
+        tokio::time::sleep(RESPONSE_DELAY).await;
         respond_with_status_and_headers(captured.stream, "200 OK", &[], b"too-late").await
-    });
-    let error = wait_for_error_response(&mut server, timeout_request_id).await?;
+    };
+    let error = {
+        let rpc_error = wait_for_error_response(&mut server, timeout_request_id);
+        tokio::pin!(rpc_error);
+        tokio::select! {
+            result = &mut rpc_error => result?,
+            result = delayed_timeout_response => {
+                if let Err(err) = result && !is_expected_peer_disconnect(&err) {
+                    return Err(err);
+                }
+                rpc_error.await?
+            }
+        }
+    };
+    let elapsed = started_at.elapsed();
     assert_eq!(error.code, -32603);
+    assert!(
+        elapsed >= Duration::from_millis(REQUEST_TIMEOUT_MS),
+        "request failed in {elapsed:?} before the {REQUEST_TIMEOUT_MS} ms deadline: {}",
+        error.message
+    );
     assert!(
         error.message.starts_with("http/request failed: "),
         "unexpected timeout error: {}",
         error.message
     );
-    match delayed_timeout_response.await? {
-        Ok(()) => {}
-        Err(err) if is_expected_peer_disconnect(&err) => {}
-        Err(err) => return Err(err),
-    }
+    // The RPC groups all send failures together. This executor classifies its
+    // only failed send before returning the error, independently of RPC latency.
+    let logs = std::fs::read_to_string(executor_log.path())?;
+    assert!(
+        logs.contains("error_is_timeout=true"),
+        "executor did not classify the request failure as a timeout: {}",
+        error.message
+    );
 
     server.shutdown().await?;
     Ok(())
@@ -713,6 +841,9 @@ async fn accept_http_request(listener: &TcpListener) -> anyhow::Result<CapturedH
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).await?;
+        if !line.ends_with('\n') {
+            return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into());
+        }
         if line == "\r\n" {
             break;
         }

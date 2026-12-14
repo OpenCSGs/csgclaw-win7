@@ -220,3 +220,18 @@
 +[[noreturn]] void throwWindowsError(const wchar_t *prefix, DWORD error=GetLastError());
  
  #endif // WINPTY_EXCEPTION_H
+--- a/src/libwinpty/winpty.cc
++++ b/src/libwinpty/winpty.cc
+@@ -239,7 +239,11 @@
+         if (waitRet != WAIT_OBJECT_0) {
+             // The I/O is still pending.  Cancel it, close the I/O event, and
+             // throw an exception.
+             if (waitRet == WAIT_OBJECT_0 + 1) {
+-                throw LibWinptyException(WINPTY_ERROR_AGENT_DIED, L"agent died");
++                DWORD code = 0;
++                GetExitCodeProcess(wp.agentProcess.get(), &code);
++                wchar_t detail[96] = {};
++                swprintf_s(detail, L"agent exited before connecting (0x%08lx)", code);
++                throw LibWinptyException(WINPTY_ERROR_AGENT_DIED, detail);
+             } else if (waitRet == WAIT_TIMEOUT) {
+                 throw LibWinptyException(WINPTY_ERROR_AGENT_TIMEOUT,

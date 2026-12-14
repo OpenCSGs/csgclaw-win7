@@ -4,6 +4,7 @@
 //! that block on user decisions.
 
 use super::*;
+use codex_app_server_protocol::CommandExecutionApprovalKind;
 
 impl ChatWidget {
     pub(super) fn on_exec_approval_request(&mut self, _id: String, ev: ExecApprovalRequestEvent) {
@@ -54,8 +55,11 @@ impl ChatWidget {
                     .ok()
                     .or_else(|| Some(command.join(" ")))
             }
+            GuardianAssessmentAction::WriteStdin { .. } => {
+                Some(auto_review_denials::action_summary(action))
+            }
             GuardianAssessmentAction::ApplyPatch { files, .. } => Some(if files.len() == 1 {
-                format!("apply_patch touching {}", files[0].display())
+                format!("apply_patch touching {}", files[0].render_for_ui())
             } else {
                 format!("apply_patch touching {} files", files.len())
             }),
@@ -85,7 +89,8 @@ impl ChatWidget {
                 argv.clone()
             })
             .filter(|command| !command.is_empty()),
-            GuardianAssessmentAction::ApplyPatch { .. }
+            GuardianAssessmentAction::WriteStdin { .. }
+            | GuardianAssessmentAction::ApplyPatch { .. }
             | GuardianAssessmentAction::NetworkAccess { .. }
             | GuardianAssessmentAction::McpToolCall { .. }
             | GuardianAssessmentAction::RequestPermissions { .. } => None,
@@ -138,12 +143,12 @@ impl ChatWidget {
                     status.details_max_lines,
                 );
             } else if self.status_state.current_status.is_guardian_review() {
-                self.set_status_header(String::from("Working"));
+                self.restore_reasoning_status_header();
             }
         } else if self.status_state.pending_guardian_review_status.is_empty()
             && self.status_state.current_status.is_guardian_review()
         {
-            self.set_status_header(String::from("Working"));
+            self.restore_reasoning_status_header();
         }
 
         if ev.status == GuardianAssessmentStatus::Approved {
@@ -160,10 +165,16 @@ impl ChatWidget {
                 )
             } else {
                 match &ev.action {
+                    GuardianAssessmentAction::WriteStdin { .. } => {
+                        history_cell::new_guardian_timed_out_action_request(format!(
+                            "codex could {}",
+                            auto_review_denials::action_summary(&ev.action)
+                        ))
+                    }
                     GuardianAssessmentAction::ApplyPatch { files, .. } => {
                         let files = files
                             .iter()
-                            .map(|path| path.display().to_string())
+                            .map(codex_utils_path_uri::LegacyAppPathString::render_for_ui)
                             .collect::<Vec<_>>();
                         history_cell::new_guardian_timed_out_patch_request(files)
                     }
@@ -204,10 +215,16 @@ impl ChatWidget {
             )
         } else {
             match &ev.action {
+                GuardianAssessmentAction::WriteStdin { .. } => {
+                    history_cell::new_guardian_denied_action_request(format!(
+                        "codex to {}",
+                        auto_review_denials::action_summary(&ev.action)
+                    ))
+                }
                 GuardianAssessmentAction::ApplyPatch { files, .. } => {
                     let files = files
                         .iter()
-                        .map(|path| path.display().to_string())
+                        .map(codex_utils_path_uri::LegacyAppPathString::render_for_ui)
                         .collect::<Vec<_>>();
                     history_cell::new_guardian_denied_patch_request(files)
                 }
@@ -248,7 +265,7 @@ impl ChatWidget {
         );
     }
 
-    pub(super) fn on_request_user_input(&mut self, ev: ToolRequestUserInputParams) {
+    pub(super) fn on_request_user_input(&mut self, ev: UserInputRequest) {
         self.defer_or_handle(
             ev,
             InterruptManager::push_user_input,
@@ -256,7 +273,7 @@ impl ChatWidget {
         );
     }
 
-    pub(super) fn on_request_permissions(&mut self, ev: RequestPermissionsEvent) {
+    pub(super) fn on_request_permissions(&mut self, ev: PermissionsApprovalRequest) {
         self.defer_or_handle(
             ev,
             InterruptManager::push_request_permissions,
@@ -266,13 +283,18 @@ impl ChatWidget {
 
     pub(crate) fn handle_exec_approval_now(&mut self, ev: ExecApprovalRequestEvent) {
         self.flush_answer_stream_with_separator();
-        self.flush_completed_command_activity();
-        let command = shlex::try_join(ev.command.iter().map(String::as_str))
-            .unwrap_or_else(|_| ev.command.join(" "));
-        self.notify(Notification::ExecApprovalRequested { command });
+        let subject = if ev.kind == CommandExecutionApprovalKind::WriteStdin {
+            "send terminal input".to_string()
+        } else if let Some(network) = &ev.network_approval_context {
+            format!("network access to {}", network.host)
+        } else {
+            strip_bash_lc_and_escape(&ev.command)
+        };
+        self.notify(Notification::ExecApprovalRequested { subject });
 
         let available_decisions = ev.effective_available_decisions();
         let request = ApprovalRequest::Exec(ExecApprovalRequest {
+            kind: ev.kind,
             thread_id: self.thread_id.unwrap_or_default(),
             thread_label: None,
             id: ev.effective_approval_id(),
@@ -285,16 +307,11 @@ impl ChatWidget {
         });
         self.bottom_pane
             .push_approval_request(request, &self.config.features);
-        self.set_ambient_pet_notification(
-            crate::pets::PetNotificationKind::Waiting,
-            /*body*/ None,
-        );
         self.request_redraw();
     }
 
     pub(crate) fn handle_apply_patch_approval_now(&mut self, ev: ApplyPatchApprovalRequestEvent) {
         self.flush_answer_stream_with_separator();
-        self.flush_completed_command_activity();
 
         let changed_paths = ev.changes.keys().cloned().collect();
         let request = ApprovalRequest::ApplyPatch(ApplyPatchApprovalRequest {
@@ -307,10 +324,6 @@ impl ChatWidget {
         });
         self.bottom_pane
             .push_approval_request(request, &self.config.features);
-        self.set_ambient_pet_notification(
-            crate::pets::PetNotificationKind::Waiting,
-            /*body*/ None,
-        );
         self.request_redraw();
         self.notify(Notification::EditApprovalRequested {
             cwd: self.config.cwd.to_path_buf(),
@@ -324,7 +337,6 @@ impl ChatWidget {
         params: McpServerElicitationRequestParams,
     ) {
         self.flush_answer_stream_with_separator();
-        self.flush_completed_command_activity();
 
         self.notify(Notification::ElicitationRequested {
             server_name: params.server_name.clone(),
@@ -335,6 +347,7 @@ impl ChatWidget {
         if let Some(params) = crate::bottom_pane::AppLinkViewParams::from_url_app_server_request(
             thread_id,
             &params.server_name,
+            params.environment_id.as_deref(),
             request_id.clone(),
             &params.request,
         ) {
@@ -348,18 +361,43 @@ impl ChatWidget {
                 .push_mcp_server_elicitation_request(request);
         } else {
             match params.request {
-                McpServerElicitationRequest::Form { message, .. } => {
+                McpServerElicitationRequest::Form {
+                    message,
+                    requested_schema,
+                    ..
+                } => {
                     let request = ApprovalRequest::McpElicitation(McpElicitationApprovalRequest {
+                        has_required_fields: requested_schema
+                            .required
+                            .as_ref()
+                            .is_some_and(|fields| !fields.is_empty()),
                         thread_id,
                         thread_label: None,
                         server_name: params.server_name,
+                        environment_id: params.environment_id,
                         request_id,
                         message,
                     });
                     self.bottom_pane
                         .push_approval_request(request, &self.config.features);
                 }
+                McpServerElicitationRequest::UserVerification {
+                    title, description, ..
+                } => {
+                    self.bottom_pane.push_user_verification_request(
+                        thread_id,
+                        crate::bottom_pane::user_verification::UserVerificationRequest {
+                            thread_label: None,
+                            server_name: params.server_name,
+                            environment_id: params.environment_id,
+                            request_id,
+                            title,
+                            description,
+                        },
+                    );
+                }
                 McpServerElicitationRequest::OpenAiForm { .. }
+                | McpServerElicitationRequest::OpenAiElicitationForm { .. }
                 | McpServerElicitationRequest::Url { .. } => {
                     self.app_event_tx.resolve_elicitation(
                         thread_id,
@@ -372,21 +410,23 @@ impl ChatWidget {
                 }
             }
         }
-        self.set_ambient_pet_notification(
-            crate::pets::PetNotificationKind::Waiting,
-            /*body*/ None,
-        );
         self.request_redraw();
     }
 
     pub(crate) fn push_approval_request(&mut self, request: ApprovalRequest) {
-        self.flush_completed_command_activity();
         self.bottom_pane
             .push_approval_request(request, &self.config.features);
-        self.set_ambient_pet_notification(
-            crate::pets::PetNotificationKind::Waiting,
-            /*body*/ None,
-        );
+        self.request_redraw();
+    }
+
+    pub(crate) fn push_user_verification_request(
+        &mut self,
+        thread_id: ThreadId,
+        request: crate::bottom_pane::user_verification::UserVerificationRequest,
+    ) {
+        // Inactive-thread prompts must leave the foreground stream and command activity intact.
+        self.bottom_pane
+            .push_user_verification_request(thread_id, request);
         self.request_redraw();
     }
 
@@ -394,19 +434,13 @@ impl ChatWidget {
         &mut self,
         request: McpServerElicitationFormRequest,
     ) {
-        self.flush_completed_command_activity();
         self.bottom_pane
             .push_mcp_server_elicitation_request(request);
-        self.set_ambient_pet_notification(
-            crate::pets::PetNotificationKind::Waiting,
-            /*body*/ None,
-        );
         self.request_redraw();
     }
 
-    pub(crate) fn handle_request_user_input_now(&mut self, ev: ToolRequestUserInputParams) {
+    pub(crate) fn handle_request_user_input_now(&mut self, ev: UserInputRequest) {
         self.flush_answer_stream_with_separator();
-        self.flush_completed_command_activity();
         let question_count = ev.questions.len();
         let summary = Notification::user_input_request_summary(&ev.questions);
         let title = match (question_count, summary.as_deref()) {
@@ -416,30 +450,11 @@ impl ChatWidget {
         };
         self.notify(Notification::PlanModePrompt { title });
         self.bottom_pane.push_user_input_request(ev);
-        self.set_ambient_pet_notification(
-            crate::pets::PetNotificationKind::Waiting,
-            /*body*/ None,
-        );
         self.request_redraw();
     }
 
-    pub(crate) fn handle_request_permissions_now(&mut self, ev: RequestPermissionsEvent) {
+    pub(crate) fn handle_request_permissions_now(&mut self, ev: PermissionsApprovalRequest) {
         self.flush_answer_stream_with_separator();
-        self.flush_completed_command_activity();
-        let request = ApprovalRequest::Permissions(PermissionsApprovalRequest {
-            thread_id: self.thread_id.unwrap_or_default(),
-            thread_label: None,
-            call_id: ev.call_id,
-            environment_id: ev.environment_id,
-            reason: ev.reason,
-            permissions: ev.permissions,
-        });
-        self.bottom_pane
-            .push_approval_request(request, &self.config.features);
-        self.set_ambient_pet_notification(
-            crate::pets::PetNotificationKind::Waiting,
-            /*body*/ None,
-        );
-        self.request_redraw();
+        self.push_approval_request(ApprovalRequest::Permissions(ev));
     }
 }

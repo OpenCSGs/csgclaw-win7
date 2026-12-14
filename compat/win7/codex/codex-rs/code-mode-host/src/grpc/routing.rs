@@ -2,13 +2,13 @@ use std::sync::Arc;
 use std::sync::PoisonError;
 
 use codex_code_mode_protocol::CodeModeNestedToolCall;
+use codex_code_mode_protocol::CodeModeToolResult;
 use codex_code_mode_protocol::grpc as proto;
 use codex_code_mode_protocol::host::MAX_FRAME_BYTES;
 use codex_protocol::ToolName;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use prost::Message;
-use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
@@ -24,7 +24,7 @@ use super::session::ToolSubscription;
 use super::validation;
 use crate::OUTGOING_CHANNEL_CAPACITY;
 
-const MAX_SUBSCRIPTIONS: usize = OUTGOING_CHANNEL_CAPACITY;
+const MAX_SUBSCRIPTIONS: usize = 128;
 
 impl GrpcSession {
     pub(super) fn subscribe(
@@ -92,7 +92,7 @@ impl GrpcSession {
         execution_id: String,
         invocation_id: Uuid,
         input_json: Option<Vec<u8>>,
-        response: oneshot::Sender<Result<JsonValue, String>>,
+        response: oneshot::Sender<Result<CodeModeToolResult, String>>,
         cancellation: &CancellationToken,
     ) -> Result<(), String> {
         let cell_id = invocation.cell_id.to_string();
@@ -103,7 +103,7 @@ impl GrpcSession {
         let canonical_tool_name =
             ToolName::new(tool_name.namespace.clone(), tool_name.name.clone())
                 .with_default_namespace();
-        let (sequence, subscriptions) = {
+        let (sequence, traceparent, subscriptions) = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(execution) = state.cells.get(&cell_id) else {
                 return Err("code-mode cell closed before dispatching its tool call".to_string());
@@ -124,8 +124,14 @@ impl GrpcSession {
                 })
                 .map(|subscription| (subscription.id, subscription.sender.clone()))
                 .collect::<Vec<_>>();
-            (sequence, subscriptions)
+            (sequence, execution.traceparent.clone(), subscriptions)
         };
+        // The saved traceparent belongs to the outer execution. Prefer the runtime's
+        // per-tool span so the callback is nested under its invocation, with the
+        // execution context as a fallback when no current span context is available.
+        let traceparent = codex_otel::current_span_w3c_trace_context()
+            .and_then(|trace| trace.traceparent)
+            .or(traceparent);
         if subscriptions.is_empty() {
             return Err("no code-mode tool subscription matches the requested tool".to_string());
         }
@@ -139,6 +145,8 @@ impl GrpcSession {
             tool_kind: conversions::tool_kind(invocation.tool_kind),
             input_json,
             sequence,
+            traceparent,
+            heartbeat: None,
         };
         if message.encoded_len() > MAX_FRAME_BYTES {
             return Err(format!(
@@ -207,7 +215,7 @@ impl GrpcSession {
     pub(super) fn complete_invocation(
         &self,
         invocation_id: Uuid,
-        result: Result<JsonValue, String>,
+        result: Result<CodeModeToolResult, String>,
     ) -> Result<(), Status> {
         let response = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

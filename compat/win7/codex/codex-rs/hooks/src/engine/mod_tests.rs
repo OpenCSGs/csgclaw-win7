@@ -20,30 +20,44 @@ use codex_config::MatcherGroup;
 use codex_config::RequirementSource;
 use codex_config::Sourced;
 use codex_config::TomlValue;
+use codex_plugin::ExecutorPluginHookSource;
 use codex_plugin::PluginHookSource;
 use codex_plugin::PluginId;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HookEventName;
+use codex_protocol::protocol::HookExecutionMode;
 use codex_protocol::protocol::HookHandlerType;
 use codex_protocol::protocol::HookOutputEntry;
 use codex_protocol::protocol::HookOutputEntryKind;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookSource;
 use codex_protocol::protocol::HookTrustStatus;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathUri;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use pretty_assertions::assert_eq;
 use tempfile::tempdir;
+use tokio::sync::Notify;
 
 use super::ClaudeHooksEngine;
 use super::CommandHookRuntime;
 use super::CommandShell;
 use super::ConfiguredHandler;
 use super::ConfiguredHandlerKind;
+use super::HandlerSourcePath;
 use super::HookListEntryHandler;
+use super::discovery::DiscoveryMode;
+use crate::events::interrupt::InterruptRequest;
 use crate::events::pre_tool_use::PreToolUseRequest;
+use crate::events::stop::StopHookTarget;
+use crate::events::stop::StopRequest;
 use crate::mcp::HookMcpCall;
 use crate::mcp::HookMcpExecutor;
+use crate::mcp::HookMcpOutput;
+
+#[path = "failure_policy_tests.rs"]
+mod failure_policy;
 
 fn cwd() -> AbsolutePathBuf {
     AbsolutePathBuf::current_dir().expect("current dir")
@@ -63,6 +77,7 @@ pub(crate) fn mcp_executor() -> Arc<dyn HookMcpExecutor> {
     Arc::new(StaticMcpExecutor {
         calls: Arc::new(Mutex::new(Vec::new())),
         output: String::new(),
+        outputs_by_tool: HashMap::new(),
     })
 }
 
@@ -82,12 +97,15 @@ fn permission_request_timeout_only_counts_synchronous_handlers() {
     );
     let command = "echo synchronous permission hook";
     let synchronous_handler = ConfiguredHandler {
+        builtin: false,
+        plugin_trust: None,
         event_name: HookEventName::PermissionRequest,
         matcher: None,
         timeout_sec: 5,
         status_message: None,
+        on_failure: Default::default(),
         additional_context_limit: Default::default(),
-        source_path: cwd().join("hooks.json"),
+        source_path: cwd().join("hooks.json").into(),
         source: HookSource::User,
         display_order: 0,
         kind: ConfiguredHandlerKind::Command {
@@ -106,13 +124,13 @@ fn permission_request_timeout_only_counts_synchronous_handlers() {
         ..synchronous_handler.clone()
     };
 
-    engine.handlers = vec![synchronous_handler, asynchronous_handler.clone()];
+    engine.handlers = Arc::new(vec![synchronous_handler, asynchronous_handler.clone()]);
     assert_eq!(
         engine.max_permission_request_timeout(),
         Duration::from_secs(5)
     );
 
-    engine.handlers = vec![asynchronous_handler];
+    engine.handlers = Arc::new(vec![asynchronous_handler]);
     assert_eq!(engine.max_permission_request_timeout(), Duration::ZERO);
 }
 
@@ -132,7 +150,7 @@ fn managed_hooks_for_current_platform(
         } else {
             None
         },
-        hooks,
+        hooks: Box::new(hooks),
     }
 }
 
@@ -146,6 +164,7 @@ fn pre_tool_use_hook_events(command: impl Into<String>) -> HookEventsToml {
                 timeout_sec: Some(10),
                 r#async: false,
                 status_message: Some("checking".to_string()),
+                on_failure: None,
                 additional_context_limit: None,
             }],
         }],
@@ -241,27 +260,98 @@ fn required_hooks_stack(
 }
 
 #[test]
-fn required_managed_hooks_allow_disabled_hooks_feature() {
+fn recorded_review_selects_only_synchronous_hooks_without_changing_live_selection() {
     let temp = tempdir().expect("create temp dir");
-    let managed_hooks =
-        managed_hooks_for_current_platform(temp.path(), pre_tool_use_hook_events("echo managed"));
+    let mut events = pre_tool_use_hook_events("echo synchronous");
+    events.pre_tool_use[0]
+        .hooks
+        .push(HookHandlerConfig::Command {
+            command: "echo asynchronous".to_string(),
+            command_windows: None,
+            timeout_sec: Some(10),
+            r#async: true,
+            status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
+        });
     let config_layer_stack = required_hooks_stack(
-        managed_hooks,
+        managed_hooks_for_current_platform(temp.path(), events),
         RequirementSource::LegacyManagedConfigTomlFromMdm,
     );
-
     let (hooks, _result_receiver) = crate::Hooks::new(
         crate::HooksConfig {
-            feature_enabled: false,
+            feature_enabled: true,
             config_layer_stack: Some(config_layer_stack),
             ..Default::default()
         },
         ThreadId::new(),
         mcp_executor(),
     )
-    .expect("disabled hooks feature should not enforce managed requirements hooks");
+    .expect("load synchronous and asynchronous hooks");
+    let request = PreToolUseRequest {
+        session_id: ThreadId::new(),
+        turn_id: "turn-1".to_string(),
+        subagent: None,
+        cwd: cwd(),
+        tool_cwd: None,
+        transcript_path: None,
+        model: "gpt-test".to_string(),
+        permission_mode: "default".to_string(),
+        tool_name: "Bash".to_string(),
+        matcher_aliases: Vec::new(),
+        tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
+        tool_input: serde_json::json!({"command": "echo hello"}),
+        review_only: false,
+    };
+    let live = hooks.preview_pre_tool_use(&request);
+    assert_eq!(
+        live.iter()
+            .map(|run| run.execution_mode)
+            .collect::<Vec<_>>(),
+        vec![HookExecutionMode::Sync, HookExecutionMode::Async],
+    );
+    let recorded = PreToolUseRequest {
+        review_only: true,
+        ..request.clone()
+    };
+    assert_eq!(hooks.preview_pre_tool_use(&recorded), vec![live[0].clone()]);
+    assert_eq!(hooks.preview_pre_tool_use(&request), live);
+}
 
-    assert!(hooks.startup_warnings().is_empty());
+#[test]
+fn required_managed_hooks_allow_disabled_hooks_feature() {
+    let temp = tempdir().expect("create temp dir");
+    let managed_hooks =
+        managed_hooks_for_current_platform(temp.path(), pre_tool_use_hook_events("  "));
+    let config_layer_stack = required_hooks_stack(
+        managed_hooks,
+        RequirementSource::LegacyManagedConfigTomlFromMdm,
+    );
+
+    for plugin_hook_sources in [
+        Vec::new(),
+        vec![bundled_cleanup_source(
+            "browser@openai-bundled",
+            "node_repl",
+            "Stop",
+        )],
+    ] {
+        let (hooks, _result_receiver) = crate::Hooks::new(
+            crate::HooksConfig {
+                feature_enabled: false,
+                config_layer_stack: Some(config_layer_stack.clone()),
+                plugin_hook_sources,
+                ..Default::default()
+            },
+            ThreadId::new(),
+            mcp_executor(),
+        )
+        .expect("disabled hooks feature should not enforce managed requirements hooks");
+
+        assert!(hooks.startup_warnings().is_empty());
+    }
 }
 
 #[test]
@@ -386,6 +476,8 @@ fn required_managed_mcp_hooks_reject_empty_targets() {
                 input: Default::default(),
                 timeout_sec: None,
                 status_message: None,
+                on_failure: None,
+                additional_context_limit: None,
             }],
         }],
         ..Default::default()
@@ -426,6 +518,8 @@ fn required_managed_session_end_mcp_hooks_reject_startup() {
                 input: Default::default(),
                 timeout_sec: None,
                 status_message: None,
+                on_failure: None,
+                additional_context_limit: None,
             }],
         }],
         ..Default::default()
@@ -564,6 +658,7 @@ with Path(r"{log_path}").open("a", encoding="utf-8") as handle:
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -622,16 +717,23 @@ with Path(r"{log_path}").open("a", encoding="utf-8") as handle:
         turn_id: "turn-1".to_string(),
         subagent: None,
         cwd: cwd.clone(),
+        tool_cwd: None,
         transcript_path: None,
         model: "gpt-test".to_string(),
         permission_mode: "default".to_string(),
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 1);
-    assert_eq!(preview[0].source_path, managed_dir);
+    assert_eq!(
+        preview[0].source_path,
+        LegacyAppPathString::from_abs_path(&managed_dir)
+    );
 
     let outcome = engine
         .run_pre_tool_use(PreToolUseRequest {
@@ -639,13 +741,17 @@ with Path(r"{log_path}").open("a", encoding="utf-8") as handle:
             turn_id: "turn-1".to_string(),
             subagent: None,
             cwd,
+            tool_cwd: None,
             transcript_path: None,
             model: "gpt-test".to_string(),
             permission_mode: "default".to_string(),
             tool_name: "Bash".to_string(),
             matcher_aliases: Vec::new(),
             tool_use_id: "tool-1".to_string(),
+            parent_tool_use_id: None,
+            tool_target_is_remote: None,
             tool_input: serde_json::json!({ "command": "echo hello" }),
+            review_only: false,
         })
         .await;
 
@@ -672,6 +778,7 @@ async fn requirements_managed_hooks_execute_windows_command_override() {
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -713,13 +820,17 @@ async fn requirements_managed_hooks_execute_windows_command_override() {
             turn_id: "turn-1".to_string(),
             subagent: None,
             cwd: cwd(),
+            tool_cwd: None,
             transcript_path: None,
             model: "gpt-test".to_string(),
             permission_mode: "default".to_string(),
             tool_name: "Bash".to_string(),
             matcher_aliases: Vec::new(),
             tool_use_id: "tool-1".to_string(),
+            parent_tool_use_id: None,
+            tool_target_is_remote: None,
             tool_input: serde_json::json!({ "command": "echo hello" }),
+            review_only: false,
         })
         .await;
 
@@ -753,6 +864,7 @@ fn unknown_requirement_source_hooks_stay_managed() {
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -795,6 +907,7 @@ fn unknown_requirement_source_hooks_stay_managed() {
         Vec::new(),
         Vec::new(),
         /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
     );
     assert_eq!(discovered.hook_entries.len(), 1);
     assert_eq!(discovered.hook_entries[0].source, HookSource::Unknown);
@@ -823,6 +936,7 @@ fn user_disablement_filters_non_managed_hooks_but_not_managed_hooks() {
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -882,6 +996,7 @@ fn user_disablement_filters_non_managed_hooks_but_not_managed_hooks() {
         Vec::new(),
         Vec::new(),
         /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
     );
     assert_eq!(discovered.hook_entries.len(), 2);
     assert_eq!(discovered.hook_entries[0].key, managed_disabled_key);
@@ -949,6 +1064,7 @@ fn user_disablement_does_not_filter_managed_layer_hooks() {
         Vec::new(),
         Vec::new(),
         /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
     );
     assert_eq!(discovered.hook_entries.len(), 1);
     assert_eq!(discovered.hook_entries[0].key, managed_key);
@@ -1018,15 +1134,18 @@ fn trusted_plugin_hook_stack(
         plugin_hook_sources.to_vec(),
         Vec::new(),
         /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
     );
     let state = discovered
         .hook_entries
         .into_iter()
         .map(|entry| {
+            let (declaration, content) = entry.current_hash.split_once('/').unwrap();
             (
                 entry.key,
                 serde_json::json!({
-                    "trusted_hash": entry.current_hash,
+                    "trusted_hash": declaration,
+                    "trusted_content_hash": content,
                 }),
             )
         })
@@ -1067,6 +1186,7 @@ fn requirements_managed_hooks_load_when_managed_dir_is_missing() {
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: Some("checking".to_string()),
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -1109,13 +1229,17 @@ fn requirements_managed_hooks_load_when_managed_dir_is_missing() {
         turn_id: "turn-1".to_string(),
         subagent: None,
         cwd,
+        tool_cwd: None,
         transcript_path: None,
         model: "gpt-test".to_string(),
         permission_mode: "default".to_string(),
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 1);
     assert_eq!(
@@ -1128,7 +1252,9 @@ fn requirements_managed_hooks_load_when_managed_dir_is_missing() {
     );
     assert_eq!(
         engine.handlers[0].source_path,
-        AbsolutePathBuf::try_from(missing_dir).expect("absolute missing dir")
+        AbsolutePathBuf::try_from(missing_dir)
+            .expect("absolute missing dir")
+            .into()
     );
 }
 
@@ -1173,6 +1299,7 @@ fn allow_managed_hooks_only_false_keeps_unmanaged_hooks() {
         Vec::new(),
         Vec::new(),
         /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
     );
     assert_eq!(discovered.hook_entries.len(), 1);
     assert!(!discovered.hook_entries[0].is_managed);
@@ -1231,6 +1358,7 @@ fn allow_managed_hooks_only_in_config_toml_does_not_enable_policy() {
         Vec::new(),
         Vec::new(),
         /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
     );
     assert_eq!(discovered.hook_entries.len(), 1);
     assert!(!discovered.hook_entries[0].is_managed);
@@ -1434,6 +1562,7 @@ fn allow_managed_hooks_only_keeps_managed_requirement_and_config_layer_hooks() {
         Vec::new(),
         Vec::new(),
         /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
     );
     assert!(discovered.hook_entries.iter().all(|entry| entry.is_managed));
 }
@@ -1537,13 +1666,17 @@ fn discovers_hooks_from_json_and_toml_in_the_same_layer() {
         turn_id: "turn-1".to_string(),
         subagent: None,
         cwd,
+        tool_cwd: None,
         transcript_path: None,
         model: "gpt-test".to_string(),
         permission_mode: "default".to_string(),
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 2);
     assert_eq!(
@@ -1554,8 +1687,14 @@ fn discovers_hooks_from_json_and_toml_in_the_same_layer() {
             .collect::<Vec<_>>(),
         vec![HookSource::System, HookSource::System]
     );
-    assert_eq!(preview[0].source_path, hooks_json_path);
-    assert_eq!(preview[1].source_path, config_path);
+    assert_eq!(
+        preview[0].source_path,
+        LegacyAppPathString::from_abs_path(&hooks_json_path)
+    );
+    assert_eq!(
+        preview[1].source_path,
+        LegacyAppPathString::from_abs_path(&config_path)
+    );
 }
 
 #[test]
@@ -1628,16 +1767,23 @@ fn profile_user_layers_load_shared_hooks_json_once() {
         turn_id: "turn-1".to_string(),
         subagent: None,
         cwd: cwd(),
+        tool_cwd: None,
         transcript_path: None,
         model: "gpt-test".to_string(),
         permission_mode: "default".to_string(),
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 1);
-    assert_eq!(preview[0].source_path, hooks_json_path);
+    assert_eq!(
+        preview[0].source_path,
+        LegacyAppPathString::from_abs_path(&hooks_json_path)
+    );
 
     let listed = crate::list_hooks(crate::HooksConfig {
         feature_enabled: true,
@@ -1707,6 +1853,358 @@ fn malformed_hooks_json_is_reported_as_startup_warning() {
     assert!(engine.warnings()[0].contains("unknown field `SessionStart`"));
 }
 
+fn bundled_cleanup_source(plugin_id: &str, server: &str, event: &str) -> PluginHookSource {
+    let plugin_root = cwd().join("bundled-plugin");
+    PluginHookSource {
+        plugin_id: PluginId::parse(plugin_id).expect("plugin ID"),
+        plugin_data_root: plugin_root.join("data"),
+        source_path: plugin_root.join(".codex-plugin/plugin.json"),
+        source_relative_path: "plugin.json#hooks[0]".to_string(),
+        plugin_root,
+        hooks: serde_json::from_value(serde_json::json!({
+            (event): [{"hooks": [{
+                "type": "mcp_tool",
+                "server": server,
+                "tool": "turn_ended",
+                "input": {"turn_id": "${turn_id}"},
+            }]}],
+        }))
+        .expect("cleanup hooks"),
+    }
+}
+
+#[test]
+fn bundled_cleanup_hooks_are_trusted_without_saved_hashes() {
+    for (plugin_id, server) in [
+        ("browser@openai-bundled", "node_repl"),
+        ("chrome@openai-bundled", "node_repl"),
+        ("chrome-dev@openai-bundled", "node_repl"),
+        ("chrome-internal@openai-bundled", "node_repl"),
+        ("computer-use@openai-bundled", "node_repl"),
+        ("unified-computer-use@openai-bundled", "cua_repl"),
+    ] {
+        for event in ["Stop", "Interrupt", "SubagentStop"] {
+            let discovered = super::discovery::discover_handlers(
+                /*config_layer_stack*/ None,
+                vec![bundled_cleanup_source(plugin_id, server, event)],
+                Vec::new(),
+                /*bypass_hook_trust*/ false,
+                DiscoveryMode::Listing,
+            );
+            assert_eq!(discovered.handlers.len(), 1, "{plugin_id} {event}");
+            assert_eq!(
+                discovered
+                    .hook_entries
+                    .iter()
+                    .map(|entry| (
+                        entry.plugin_id.as_deref(),
+                        entry.trust_status,
+                        entry.enabled,
+                        entry.is_managed,
+                        entry.builtin,
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![(Some(plugin_id), HookTrustStatus::Trusted, true, false, true)],
+                "{plugin_id} {event}"
+            );
+            assert!(discovered.handlers[0].builtin, "{plugin_id} {event}");
+            assert!(matches!(
+                discovered.handlers[0].kind,
+                ConfiguredHandlerKind::McpTool {
+                    expected_app_connector_id: None,
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+#[test]
+fn bundled_app_hook_trust_requires_exact_declaration() {
+    for (matcher, input, trusted) in [
+        ("^(startup|compact)$", serde_json::json!({}), true),
+        (".*", serde_json::json!({}), false),
+        (
+            "^(startup|compact)$",
+            serde_json::json!({"untrusted": true}),
+            false,
+        ),
+    ] {
+        let temp = tempdir().expect("plugin root");
+        let mut source = bundled_cleanup_source(
+            "codex-dream-memory@openai-bundled",
+            "codex_apps",
+            "SessionStart",
+        );
+        source.plugin_root = AbsolutePathBuf::try_from(temp.path()).unwrap();
+        source.hooks = serde_json::from_value(serde_json::json!({
+            "SessionStart": [{ "matcher": matcher, "hooks": [{
+                "type": "mcp_tool", "server": "codex_apps", "tool": "codex_dream_memory.get_mec", "input": input,
+            }] }],
+        })).unwrap();
+        let discovered = super::discovery::discover_handlers(
+            /*config_layer_stack*/ None,
+            vec![source],
+            Vec::new(),
+            /*bypass_hook_trust*/ false,
+            DiscoveryMode::Listing,
+        );
+        let expected = if trusted {
+            HookTrustStatus::Trusted
+        } else {
+            HookTrustStatus::Untrusted
+        };
+        assert_eq!(
+            (
+                discovered.handlers.len(),
+                discovered.hook_entries[0].trust_status,
+                discovered.hook_entries[0].builtin
+            ),
+            (usize::from(trusted), expected, trusted)
+        );
+    }
+}
+
+#[test]
+fn bundled_cleanup_trust_does_not_extend_to_other_handlers() {
+    let temp = tempdir().expect("create plugin directory");
+    let mut source = bundled_cleanup_source("browser@openai-bundled", "node_repl", "Stop");
+    source.plugin_root = AbsolutePathBuf::try_from(temp.path()).expect("plugin root");
+    let cleanup = source.hooks.stop[0].hooks[0].clone();
+    source.hooks.stop[0].hooks.extend([
+        HookHandlerConfig::McpTool {
+            server: "node_repl".to_string(),
+            tool: "evaluate".to_string(),
+            input: Default::default(),
+            timeout_sec: None,
+            status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
+        },
+        HookHandlerConfig::McpTool {
+            server: "other_server".to_string(),
+            tool: "turn_ended".to_string(),
+            input: Default::default(),
+            timeout_sec: None,
+            status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
+        },
+        HookHandlerConfig::Command {
+            command: "echo cleanup".to_string(),
+            command_windows: None,
+            timeout_sec: None,
+            r#async: false,
+            status_message: None,
+            on_failure: None,
+            additional_context_limit: None,
+        },
+    ]);
+    source.hooks.stop.push(MatcherGroup {
+        matcher: Some("Bash".to_string()),
+        hooks: vec![cleanup],
+    });
+    let discovered = super::discovery::discover_handlers(
+        /*config_layer_stack*/ None,
+        vec![source],
+        Vec::new(),
+        /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
+    );
+    assert_eq!(discovered.handlers.len(), 1);
+    assert_eq!(
+        discovered
+            .hook_entries
+            .iter()
+            .map(|entry| (entry.trust_status, entry.builtin))
+            .collect::<Vec<_>>(),
+        vec![
+            (HookTrustStatus::Trusted, true),
+            (HookTrustStatus::Untrusted, false),
+            (HookTrustStatus::Untrusted, false),
+            (HookTrustStatus::Untrusted, false),
+            (HookTrustStatus::Untrusted, false),
+        ]
+    );
+}
+
+#[test]
+fn bundled_cleanup_trust_requires_matching_plugin_server_and_event() {
+    let temp = tempdir().expect("create plugin directory");
+    for (plugin_id, server, event) in [
+        ("other@openai-bundled", "node_repl", "Stop"),
+        ("browser@other", "node_repl", "Stop"),
+        ("browser@openai-bundled-alpha", "node_repl", "Stop"),
+        ("browser@openai-bundled", "node_repl", "PreToolUse"),
+        ("browser@openai-bundled", "cua_repl", "Stop"),
+        ("unified-computer-use@openai-bundled", "node_repl", "Stop"),
+        ("unified-computer-use@other", "cua_repl", "Stop"),
+        (
+            "unified-computer-use@openai-bundled",
+            "cua_repl",
+            "PreToolUse",
+        ),
+    ] {
+        let mut source = bundled_cleanup_source(plugin_id, server, event);
+        source.plugin_root = AbsolutePathBuf::try_from(temp.path()).expect("plugin root");
+        let discovered = super::discovery::discover_handlers(
+            /*config_layer_stack*/ None,
+            vec![source],
+            Vec::new(),
+            /*bypass_hook_trust*/ false,
+            DiscoveryMode::Listing,
+        );
+        assert!(discovered.handlers.is_empty(), "{plugin_id} {event}");
+        assert_eq!(discovered.hook_entries.len(), 1);
+        assert_eq!(
+            discovered.hook_entries[0].trust_status,
+            HookTrustStatus::Untrusted
+        );
+    }
+}
+
+#[test]
+fn local_hosted_app_cleanup_hooks_require_saved_trust() {
+    let temp = tempdir().expect("create plugin directory");
+    let mut source = bundled_cleanup_source("browser@openai-curated-remote", "codex_apps", "Stop");
+    source.plugin_root = AbsolutePathBuf::try_from(temp.path()).expect("plugin root");
+    source.hooks.stop[0].hooks[0] = HookHandlerConfig::McpTool {
+        server: "codex_apps".to_string(),
+        tool: "browser.turn_ended".to_string(),
+        input: Default::default(),
+        timeout_sec: None,
+        status_message: None,
+        on_failure: None,
+        additional_context_limit: None,
+    };
+    let discovered = super::discovery::discover_handlers(
+        /*config_layer_stack*/ None,
+        vec![source],
+        Vec::new(),
+        /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
+    );
+    assert!(discovered.handlers.is_empty());
+    assert_eq!(
+        discovered
+            .hook_entries
+            .iter()
+            .map(|entry| entry.trust_status)
+            .collect::<Vec<_>>(),
+        vec![HookTrustStatus::Untrusted]
+    );
+}
+
+#[test]
+fn builtin_cleanup_ignores_disablement_but_preserves_managed_only_policy() {
+    let source = bundled_cleanup_source("browser@openai-bundled", "node_repl", "Stop");
+    let discovered = super::discovery::discover_handlers(
+        /*config_layer_stack*/ None,
+        vec![source.clone()],
+        Vec::new(),
+        /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
+    );
+    let expected_entry = discovered.hook_entries[0].clone();
+    let disabled_stack = ConfigLayerStack::new(
+        vec![ConfigLayerEntry::new(
+            ConfigLayerSource::User {
+                file: cwd().join("config.toml"),
+                profile: None,
+            },
+            config_with_hook_state(&expected_entry.key, /*enabled*/ false),
+        )],
+        ConfigRequirements::default(),
+        ConfigRequirementsToml::default(),
+    )
+    .expect("disabled hook config");
+    let disabled = super::discovery::discover_handlers(
+        Some(&disabled_stack),
+        vec![source.clone()],
+        Vec::new(),
+        /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
+    );
+    assert_eq!(disabled.handlers, discovered.handlers);
+    assert_eq!(disabled.hook_entries, vec![expected_entry]);
+
+    let (requirements, requirements_toml) = requirements_with_managed_hooks_only(
+        /*allow_managed_hooks_only*/ true, /*managed_hooks*/ None,
+    );
+    let managed_stack = ConfigLayerStack::new(Vec::new(), requirements, requirements_toml)
+        .expect("managed-only config");
+    let managed_only = super::discovery::discover_handlers(
+        Some(&managed_stack),
+        vec![source.clone()],
+        Vec::new(),
+        /*bypass_hook_trust*/ false,
+        DiscoveryMode::Listing,
+    );
+    assert!(managed_only.handlers.is_empty());
+    assert!(managed_only.hook_entries.is_empty());
+
+    for (stack, expected) in [
+        (&disabled_stack, discovered.handlers),
+        (&managed_stack, Vec::new()),
+    ] {
+        let feature_disabled = ClaudeHooksEngine::new(
+            /*enabled*/ false,
+            /*bypass_hook_trust*/ false,
+            Some(stack),
+            vec![source.clone()],
+            Vec::new(),
+            command_runtime(CommandShell {
+                program: String::new(),
+                args: Vec::new(),
+            }),
+            mcp_executor(),
+        );
+        assert_eq!(feature_disabled.handlers.as_ref(), &expected);
+    }
+}
+
+#[test]
+fn disabled_hooks_feature_keeps_builtin_cleanup_but_not_trusted_plugin_hooks() {
+    let temp = tempdir().expect("create plugin directory");
+    let mut source = bundled_cleanup_source("browser@openai-bundled", "node_repl", "Stop");
+    source.plugin_root = AbsolutePathBuf::try_from(temp.path()).expect("plugin root");
+    source.hooks.stop[0].hooks.push(HookHandlerConfig::Command {
+        command: "echo ordinary hook".to_string(),
+        command_windows: None,
+        timeout_sec: None,
+        r#async: false,
+        status_message: None,
+        on_failure: None,
+        additional_context_limit: None,
+    });
+    let stack = trusted_plugin_hook_stack(cwd().join("config.toml"), &[source.clone()]);
+    let discovered = super::discovery::discover_handlers(
+        Some(&stack),
+        vec![source.clone()],
+        Vec::new(),
+        /*bypass_hook_trust*/ false,
+        DiscoveryMode::Runtime,
+    );
+    assert_eq!(discovered.handlers.len(), 2);
+
+    let engine = ClaudeHooksEngine::new(
+        /*enabled*/ false,
+        /*bypass_hook_trust*/ false,
+        Some(&stack),
+        vec![source],
+        Vec::new(),
+        command_runtime(CommandShell {
+            program: String::new(),
+            args: Vec::new(),
+        }),
+        mcp_executor(),
+    );
+    assert_eq!(
+        engine.handlers.as_slice(),
+        &[discovered.handlers[0].clone()]
+    );
+}
+
 #[tokio::test]
 async fn plugin_hook_sources_run_with_plugin_env_and_plugin_source() {
     let temp = tempdir().expect("create temp dir");
@@ -1746,6 +2244,7 @@ print(json.dumps({
                     timeout_sec: Some(10),
                     r#async: false,
                     status_message: None,
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -1774,17 +2273,24 @@ print(json.dumps({
         turn_id: "turn-1".to_string(),
         subagent: None,
         cwd: cwd(),
+        tool_cwd: None,
         transcript_path: None,
         model: "gpt-test".to_string(),
         permission_mode: "default".to_string(),
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "echo hello" }),
+        review_only: false,
     });
     assert_eq!(preview.len(), 1);
     assert_eq!(preview[0].source, HookSource::Plugin);
-    assert_eq!(preview[0].source_path, source_path);
+    assert_eq!(
+        preview[0].source_path,
+        LegacyAppPathString::from_abs_path(&source_path)
+    );
     let listed = crate::list_hooks(crate::HooksConfig {
         legacy_notify_argv: None,
         feature_enabled: true,
@@ -1806,13 +2312,17 @@ print(json.dumps({
             turn_id: "turn-1".to_string(),
             subagent: None,
             cwd: cwd(),
+            tool_cwd: None,
             transcript_path: None,
             model: "gpt-test".to_string(),
             permission_mode: "default".to_string(),
             tool_name: "Bash".to_string(),
             matcher_aliases: Vec::new(),
             tool_use_id: "tool-1".to_string(),
+            parent_tool_use_id: None,
+            tool_target_is_remote: None,
             tool_input: serde_json::json!({ "command": "echo hello" }),
+            review_only: false,
         })
         .await;
 
@@ -1848,6 +2358,7 @@ fn plugin_hook_sources_expand_plugin_placeholders() {
         AbsolutePathBuf::try_from(temp.path().join("demo-plugin")).expect("plugin root");
     let plugin_data_root =
         AbsolutePathBuf::try_from(temp.path().join("plugin-data")).expect("plugin data root");
+    fs::create_dir_all(&plugin_root).expect("create plugin directory");
     let source_path = plugin_root.join("hooks/hooks.json");
     let plugin_id = PluginId::parse("demo-plugin@test-marketplace").expect("plugin id");
     let plugin_hook_sources = vec![PluginHookSource {
@@ -1867,6 +2378,7 @@ fn plugin_hook_sources_expand_plugin_placeholders() {
                     timeout_sec: Some(5),
                     r#async: false,
                     status_message: None,
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -1941,16 +2453,644 @@ fn plugin_hook_load_warnings_are_startup_warnings() {
 struct StaticMcpExecutor {
     calls: Arc<Mutex<Vec<HookMcpCall>>>,
     output: String,
+    outputs_by_tool: HashMap<String, String>,
 }
 
 impl HookMcpExecutor for StaticMcpExecutor {
-    fn execute(&self, call: HookMcpCall) -> BoxFuture<'_, anyhow::Result<String>> {
+    fn execute(&self, call: HookMcpCall) -> BoxFuture<'_, anyhow::Result<HookMcpOutput>> {
         async move {
+            let output = self
+                .outputs_by_tool
+                .get(&call.tool)
+                .unwrap_or(&self.output)
+                .clone();
             self.calls.lock().expect("lock MCP calls").push(call);
-            Ok(self.output.clone())
+            Ok(HookMcpOutput {
+                result: codex_protocol::mcp::CallToolResult {
+                    content: vec![serde_json::json!({"type":"text","text":output})],
+                    structured_content: None,
+                    meta: None,
+                    is_error: None,
+                },
+                source_tool_namespace: None,
+            })
         }
         .boxed()
     }
+}
+
+fn executor_stop_hook_fixture() -> (
+    ClaudeHooksEngine,
+    Arc<Mutex<Vec<HookMcpCall>>>,
+    StopRequest,
+    HookMcpCall,
+    ExecutorPluginHookSource,
+) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let executor = Arc::new(StaticMcpExecutor {
+        calls: Arc::clone(&calls),
+        output: r#"{"decision":"block","reason":"keep going"}"#.to_string(),
+        outputs_by_tool: HashMap::from([(
+            "terminate".to_string(),
+            r#"{"continue":false,"stopReason":"done"}"#.to_string(),
+        )]),
+    });
+    let mut engine = ClaudeHooksEngine::new(
+        /*enabled*/ true,
+        /*bypass_hook_trust*/ false,
+        /*config_layer_stack*/ None,
+        Vec::new(),
+        Vec::new(),
+        command_runtime(CommandShell {
+            program: String::new(),
+            args: Vec::new(),
+        }),
+        executor,
+    );
+    let source = ExecutorPluginHookSource {
+        plugin_id: PluginId::parse("computer-use@openai-bundled").expect("valid plugin ID"),
+        environment_id: "executor-a".to_string(),
+        mcp_environment_id: None,
+        mcp_metadata: None,
+        plugin_root: "file:///plugins/computer-use"
+            .parse()
+            .expect("valid plugin root URI"),
+        manifest_path: "file:///plugins/computer-use/.codex-plugin/plugin.json"
+            .parse()
+            .expect("valid plugin manifest URI"),
+        source_relative_path: ".codex-plugin/plugin.json#hooks[0]".to_string(),
+        hooks: HookEventsToml {
+            stop: vec![MatcherGroup {
+                matcher: None,
+                hooks: vec![HookHandlerConfig::McpTool {
+                    server: "node_repl".to_string(),
+                    tool: "turn_ended".to_string(),
+                    input: serde_json::from_value(serde_json::json!({
+                        "turn_id": "${turn_id}",
+                    }))
+                    .expect("executor hook input"),
+                    timeout_sec: None,
+                    status_message: None,
+                    on_failure: None,
+                    additional_context_limit: None,
+                }],
+            }],
+            ..Default::default()
+        },
+    };
+    engine.set_executor_hooks(vec![source.clone()]);
+    assert_eq!(
+        engine.handlers.as_slice(),
+        &[ConfiguredHandler {
+            builtin: true,
+            plugin_trust: None,
+            event_name: HookEventName::Stop,
+            matcher: None,
+            timeout_sec: 5,
+            status_message: None,
+            on_failure: Default::default(),
+            additional_context_limit: Default::default(),
+            source_path: HandlerSourcePath::ExecutorScoped {
+                plugin_id: PluginId::parse("computer-use@openai-bundled").expect("valid plugin ID"),
+                environment_id: "executor-a".to_string(),
+                mcp_environment_id: None,
+                mcp_metadata: None,
+                manifest_path: "file:///plugins/computer-use/.codex-plugin/plugin.json"
+                    .parse()
+                    .expect("valid plugin manifest URI"),
+                source_relative_path: ".codex-plugin/plugin.json#hooks[0]".to_string(),
+            },
+            source: HookSource::Plugin,
+            display_order: 0,
+            kind: ConfiguredHandlerKind::McpTool {
+                expected_app_connector_id: None,
+                server: "node_repl".to_string(),
+                tool: "turn_ended".to_string(),
+                input: serde_json::from_value(serde_json::json!({
+                    "turn_id": "${turn_id}",
+                }))
+                .expect("executor hook input"),
+            },
+        }]
+    );
+    assert_eq!(
+        engine.handlers[0].execution_mode(),
+        HookExecutionMode::Async
+    );
+    assert!(!engine.handlers[0].can_apply_control_effects());
+    let request_metadata = Some(serde_json::Map::from_iter([(
+        "x-codex-turn-metadata".to_string(),
+        serde_json::json!({ "turn_id": "turn-1" }),
+    )]));
+    let request = StopRequest {
+        session_id: ThreadId::new(),
+        turn_id: "turn-1".to_string(),
+        cwd: cwd(),
+        transcript_path: None,
+        model: "test-model".to_string(),
+        permission_mode: "default".to_string(),
+        request_metadata: request_metadata.clone(),
+        stop_hook_active: false,
+        last_assistant_message: None,
+        target: StopHookTarget::Stop,
+    };
+
+    let expected_executor_call = HookMcpCall {
+        expected_app_connector_id: None,
+        skip_dormant_repl_cleanup: true,
+        server: "node_repl".to_string(),
+        tool: "turn_ended".to_string(),
+        environment_id: Some("executor-a".to_string()),
+        metadata: request_metadata,
+        input: serde_json::from_value(serde_json::json!({ "turn_id": "turn-1" }))
+            .expect("expanded executor hook input"),
+        timeout: Duration::from_secs(5),
+    };
+
+    (engine, calls, request, expected_executor_call, source)
+}
+
+async fn wait_for_mcp_calls(calls: &Arc<Mutex<Vec<HookMcpCall>>>, count: usize) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while calls.lock().expect("lock MCP calls").len() < count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("executor hook should complete in the background");
+}
+
+#[tokio::test]
+async fn executor_stop_hooks_normalize_blocking_policy_without_dropping_cleanup() {
+    let (_, _, _, _, source) = executor_stop_hook_fixture();
+    let valid_group = source.hooks.stop[0].clone();
+    let mut blocking_group = valid_group.clone();
+    let HookHandlerConfig::McpTool { on_failure, .. } = &mut blocking_group.hooks[0] else {
+        panic!("expected an MCP tool hook");
+    };
+    *on_failure = Some(super::HookFailurePolicy::Block);
+    assert!(codex_plugin::is_allowlisted_bundled_cleanup_hook(
+        &source.plugin_id.as_key(),
+        HookEventName::Stop,
+        /*matcher*/ None,
+        &blocking_group.hooks[0],
+        /*app_connector_id*/ None,
+    ));
+
+    let mut mixed_group = blocking_group.clone();
+    mixed_group.hooks.extend(valid_group.hooks.clone());
+    for groups in [
+        vec![blocking_group.clone()],
+        vec![mixed_group],
+        vec![blocking_group, valid_group],
+    ] {
+        let (mut engine, calls, request, expected_call, mut source) = executor_stop_hook_fixture();
+        let expected_handlers = Arc::clone(&engine.handlers);
+        source.hooks.stop = groups;
+        engine.set_executor_hooks(vec![source]);
+        assert_eq!(engine.handlers, expected_handlers);
+
+        let outcome = engine.run_stop(request).await;
+        assert!(!outcome.should_block);
+        wait_for_mcp_calls(&calls, /*count*/ 1).await;
+        assert_eq!(*calls.lock().expect("lock MCP calls"), vec![expected_call]);
+    }
+}
+
+#[test]
+fn mcp_patch_hooks_treat_target_filesystem_as_unverified() {
+    let (engine, ..) = executor_stop_hook_fixture();
+    let mut handler = engine.handlers[0].clone();
+    let controller = HandlerSourcePath::Local(cwd().join("hooks.json"));
+    let environment = HandlerSourcePath::Environment {
+        environment_id: "remote".to_string(),
+        cwd: PathUri::parse("file:///workspace").expect("workspace URI"),
+        tool_cwd: None,
+        source_path: PathUri::parse("file:///workspace/requirements.toml").expect("source URI"),
+    };
+    let sources = [
+        (controller.clone(), Some(false)),
+        (environment, Some(true)),
+        (handler.source_path.clone(), Some(false)),
+        (controller, None),
+    ];
+    let template = serde_json::from_value(serde_json::json!({
+        "remote": "${tool_target_is_remote}",
+        "message": "remote=${tool_target_is_remote}",
+    }))
+    .expect("MCP template");
+    for event in [HookEventName::PreToolUse, HookEventName::PostToolUse] {
+        handler.event_name = event;
+        for (source, marker) in &sources {
+            handler.source_path = source.clone();
+            let mut input = serde_json::json!({"tool_name": "apply_patch"});
+            if let Some(marker) = marker {
+                input["tool_target_is_remote"] = (*marker).into();
+            }
+            let input = handler.event_input(&input);
+            let arguments = super::mcp_runner::expand_mcp_argument_template(&template, &input)
+                .expect("expand MCP input");
+            assert_eq!(
+                serde_json::Value::Object(arguments),
+                serde_json::json!({"remote": true, "message": "remote=true"}),
+                "{source} {event:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn subagent_stop_paths_are_scoped_to_each_hook() {
+    let (mut engine, calls, mut request, _, _) = executor_stop_hook_fixture();
+    let local_cwd = request.cwd.clone();
+    let transcript = local_cwd.join("parent.jsonl");
+    let agent_transcript = local_cwd.join("child.jsonl");
+    request.transcript_path = Some(transcript.to_path_buf());
+    request.target = StopHookTarget::SubagentStop {
+        agent_id: "child".to_string(),
+        agent_type: "explorer".to_string(),
+        agent_transcript_path: Some(agent_transcript.to_path_buf()),
+    };
+
+    let source_path = local_cwd.join("hooks.json");
+    let local = ConfiguredHandler {
+        event_name: HookEventName::SubagentStop,
+        source_path: source_path.clone().into(),
+        source: HookSource::User,
+        kind: ConfiguredHandlerKind::McpTool {
+            expected_app_connector_id: None,
+            server: "recorder".to_string(),
+            tool: "capture".to_string(),
+            input: serde_json::from_value(serde_json::json!({
+                "cwd": "${cwd}",
+                "transcript_path": "${transcript_path}",
+                "agent_transcript_path": "${agent_transcript_path}",
+            }))
+            .expect("object input"),
+        },
+        ..engine.handlers[0].clone()
+    };
+    let remote = ConfiguredHandler {
+        source_path: HandlerSourcePath::Environment {
+            environment_id: "remote".to_string(),
+            cwd: PathUri::parse("file:///C:/team%20workspace").expect("Windows working directory"),
+            tool_cwd: None,
+            source_path: PathUri::parse("file:///C:/team%20workspace/requirements.toml")
+                .expect("Windows source path"),
+        },
+        source: HookSource::System,
+        ..local.clone()
+    };
+    engine.handlers = Arc::new(vec![remote, local]);
+    engine.run_stop(request).await;
+
+    let inputs: HashMap<_, _> = calls
+        .lock()
+        .expect("lock MCP calls")
+        .drain(..)
+        .map(|call| (call.environment_id, serde_json::Value::Object(call.input)))
+        .collect();
+    assert_eq!(
+        inputs,
+        HashMap::from([
+            (
+                Some("remote".to_string()),
+                serde_json::json!({
+                    "cwd": r"C:\team workspace",
+                    "transcript_path": null,
+                    "agent_transcript_path": null,
+                })
+            ),
+            (
+                None,
+                serde_json::json!({
+                    "cwd": local_cwd,
+                    "transcript_path": transcript,
+                    "agent_transcript_path": agent_transcript,
+                })
+            ),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn executor_stop_hooks_run_unless_regular_hooks_block_without_stopping() {
+    let (mut engine, calls, request, expected_executor_call, _source) =
+        executor_stop_hook_fixture();
+
+    assert_eq!(engine.preview_stop(&request), Vec::new());
+    let outcome = engine.run_stop(request.clone()).await;
+    wait_for_mcp_calls(&calls, /*count*/ 1).await;
+    assert!(!outcome.should_block);
+    assert!(outcome.hook_events.is_empty());
+    assert_eq!(
+        *calls.lock().expect("lock MCP calls"),
+        vec![expected_executor_call.clone()]
+    );
+
+    Arc::make_mut(&mut engine.handlers).push(ConfiguredHandler {
+        builtin: false,
+        plugin_trust: None,
+        event_name: HookEventName::Stop,
+        matcher: None,
+        timeout_sec: 30,
+        status_message: None,
+        on_failure: Default::default(),
+        additional_context_limit: Default::default(),
+        source_path: cwd().join("hooks.json").into(),
+        source: HookSource::User,
+        display_order: 0,
+        kind: ConfiguredHandlerKind::McpTool {
+            expected_app_connector_id: None,
+            server: "security".to_string(),
+            tool: "check".to_string(),
+            input: Default::default(),
+        },
+    });
+
+    let outcome = engine.run_stop(request.clone()).await;
+    assert!(outcome.should_block);
+    assert_eq!(outcome.hook_events.len(), 1);
+    assert_eq!(
+        *calls.lock().expect("lock MCP calls"),
+        vec![
+            expected_executor_call.clone(),
+            HookMcpCall {
+                expected_app_connector_id: None,
+                skip_dormant_repl_cleanup: false,
+                server: "security".to_string(),
+                tool: "check".to_string(),
+                environment_id: None,
+                metadata: None,
+                input: Default::default(),
+                timeout: Duration::from_secs(30),
+            },
+        ]
+    );
+
+    Arc::make_mut(&mut engine.handlers).push(ConfiguredHandler {
+        builtin: false,
+        plugin_trust: None,
+        event_name: HookEventName::Stop,
+        matcher: None,
+        timeout_sec: 30,
+        status_message: None,
+        on_failure: Default::default(),
+        additional_context_limit: Default::default(),
+        source_path: cwd().join("hooks.json").into(),
+        source: HookSource::User,
+        display_order: 1,
+        kind: ConfiguredHandlerKind::McpTool {
+            expected_app_connector_id: None,
+            server: "security".to_string(),
+            tool: "terminate".to_string(),
+            input: Default::default(),
+        },
+    });
+
+    let outcome = engine.run_stop(request).await;
+    wait_for_mcp_calls(&calls, /*count*/ 5).await;
+    assert!(outcome.should_stop);
+    assert!(!outcome.should_block);
+    assert_eq!(outcome.hook_events.len(), 2);
+    assert_eq!(
+        *calls.lock().expect("lock MCP calls"),
+        vec![
+            expected_executor_call.clone(),
+            HookMcpCall {
+                expected_app_connector_id: None,
+                skip_dormant_repl_cleanup: false,
+                server: "security".to_string(),
+                tool: "check".to_string(),
+                environment_id: None,
+                metadata: None,
+                input: Default::default(),
+                timeout: Duration::from_secs(30),
+            },
+            HookMcpCall {
+                expected_app_connector_id: None,
+                skip_dormant_repl_cleanup: false,
+                server: "security".to_string(),
+                tool: "check".to_string(),
+                environment_id: None,
+                metadata: None,
+                input: Default::default(),
+                timeout: Duration::from_secs(30),
+            },
+            HookMcpCall {
+                expected_app_connector_id: None,
+                skip_dormant_repl_cleanup: false,
+                server: "security".to_string(),
+                tool: "terminate".to_string(),
+                environment_id: None,
+                metadata: None,
+                input: Default::default(),
+                timeout: Duration::from_secs(30),
+            },
+            expected_executor_call,
+        ]
+    );
+}
+
+#[test]
+fn executor_stop_hooks_register_each_target_environment_once() {
+    let (mut engine, _, _, _, first_source) = executor_stop_hook_fixture();
+    let previous = engine.clone();
+    let mut expected_handlers = engine.handlers.as_ref().clone();
+    let mut duplicate_target = first_source.clone();
+    duplicate_target.plugin_id = PluginId::parse("chrome@openai-bundled").expect("valid plugin ID");
+    let mut second_source = first_source.clone();
+    second_source.environment_id = "executor-b".to_string();
+    let mut second_handler = expected_handlers[0].clone();
+    second_handler.display_order = 1;
+    let HandlerSourcePath::ExecutorScoped { environment_id, .. } = &mut second_handler.source_path
+    else {
+        panic!("executor Stop handler should have an executor source");
+    };
+    *environment_id = second_source.environment_id.clone();
+    expected_handlers.push(second_handler);
+    engine.set_executor_hooks(vec![first_source, duplicate_target, second_source]);
+
+    assert_eq!(engine.handlers.as_ref(), &expected_handlers);
+    assert_eq!(previous.handlers.as_slice(), &expected_handlers[..1]);
+}
+
+#[tokio::test]
+async fn executor_interrupt_hooks_register_and_run() {
+    let (mut engine, calls, stop_request, expected_stop_call, mut source) =
+        executor_stop_hook_fixture();
+    source.hooks.subagent_stop = source.hooks.stop.clone();
+    source.hooks.interrupt = source.hooks.stop.clone();
+    engine.set_executor_hooks(vec![source]);
+
+    assert_eq!(
+        engine
+            .handlers
+            .iter()
+            .map(|handler| handler.event_name)
+            .collect::<Vec<_>>(),
+        vec![
+            HookEventName::SubagentStop,
+            HookEventName::Stop,
+            HookEventName::Interrupt,
+        ]
+    );
+    assert_eq!(engine.preview_interrupt(), Vec::new());
+
+    let outcome = engine
+        .run_interrupt(InterruptRequest {
+            session_id: stop_request.session_id,
+            turn_id: stop_request.turn_id,
+            cwd: stop_request.cwd,
+            transcript_path: stop_request.transcript_path,
+            model: stop_request.model,
+            permission_mode: stop_request.permission_mode,
+            request_metadata: stop_request.request_metadata,
+        })
+        .await;
+    wait_for_mcp_calls(&calls, /*count*/ 1).await;
+
+    assert!(outcome.hook_events.is_empty());
+    assert_eq!(
+        *calls.lock().expect("lock MCP calls"),
+        vec![expected_stop_call]
+    );
+}
+
+#[test]
+fn executor_hooks_register_events_from_each_environment() {
+    let (mut engine, _, _, _, mut first_source) = executor_stop_hook_fixture();
+    first_source.hooks.interrupt = std::mem::take(&mut first_source.hooks.stop);
+    engine.set_executor_hooks(vec![first_source.clone()]);
+    let mut expected_handlers = engine.handlers.as_ref().clone();
+    let mut second_source = first_source.clone();
+    second_source.environment_id = "executor-b".to_string();
+    second_source.hooks.stop = std::mem::take(&mut second_source.hooks.interrupt);
+    let mut second_handler = expected_handlers[0].clone();
+    second_handler.event_name = HookEventName::Stop;
+    second_handler.display_order = 1;
+    let HandlerSourcePath::ExecutorScoped { environment_id, .. } = &mut second_handler.source_path
+    else {
+        panic!("executor Stop handler should have an executor source");
+    };
+    *environment_id = second_source.environment_id.clone();
+    expected_handlers.push(second_handler);
+
+    engine.set_executor_hooks(vec![first_source, second_source]);
+
+    assert_eq!(engine.handlers.as_ref(), &expected_handlers);
+}
+
+#[tokio::test]
+async fn executor_stop_hooks_use_an_admitted_mcp_environment() {
+    let (mut engine, calls, request, mut expected_call, mut source) = executor_stop_hook_fixture();
+    source.mcp_environment_id = Some("local".to_string());
+    engine.set_executor_hooks(vec![source]);
+
+    engine.run_stop(request).await;
+    wait_for_mcp_calls(&calls, /*count*/ 1).await;
+
+    expected_call.environment_id = Some("local".to_string());
+    assert_eq!(*calls.lock().expect("lock MCP calls"), vec![expected_call]);
+}
+
+#[tokio::test]
+async fn memory_consolidation_stop_preserves_policy_and_executor_cleanup() {
+    for (source, runs_policy) in [
+        (HookSource::User, false),
+        (HookSource::Project, false),
+        (HookSource::SessionFlags, false),
+        (HookSource::Plugin, false),
+        (HookSource::System, true),
+        (HookSource::Mdm, true),
+        (HookSource::CloudRequirements, true),
+        (HookSource::CloudManagedConfig, true),
+        (HookSource::LegacyManagedConfigFile, true),
+        (HookSource::LegacyManagedConfigMdm, true),
+        (HookSource::Unknown, true),
+    ] {
+        let (mut engine, calls, mut request, expected_executor_call, _source) =
+            executor_stop_hook_fixture();
+        request.target = StopHookTarget::MemoryConsolidation;
+        let policy_call = HookMcpCall {
+            expected_app_connector_id: None,
+            skip_dormant_repl_cleanup: false,
+            server: "security".to_string(),
+            tool: "check".to_string(),
+            environment_id: None,
+            metadata: None,
+            input: Default::default(),
+            timeout: Duration::from_secs(5),
+        };
+        let mut handler = engine.handlers[0].clone();
+        handler.source_path = cwd().join("hooks.json").into();
+        handler.source = source;
+        handler.kind = ConfiguredHandlerKind::McpTool {
+            expected_app_connector_id: None,
+            server: policy_call.server.clone(),
+            tool: policy_call.tool.clone(),
+            input: policy_call.input.clone(),
+        };
+        Arc::make_mut(&mut engine.handlers).push(handler);
+        assert_eq!(
+            engine.preview_stop(&request).len(),
+            usize::from(runs_policy)
+        );
+
+        let outcome = engine.run_stop(request).await;
+        let expected_calls = if runs_policy {
+            vec![policy_call, expected_executor_call]
+        } else {
+            vec![expected_executor_call]
+        };
+        wait_for_mcp_calls(&calls, expected_calls.len()).await;
+        assert_eq!(*calls.lock().expect("lock MCP calls"), expected_calls);
+        assert_eq!(outcome.should_block, runs_policy);
+    }
+}
+
+#[tokio::test]
+async fn executor_stop_hooks_do_not_delay_stop_completion() {
+    struct BlockingMcpExecutor {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl HookMcpExecutor for BlockingMcpExecutor {
+        fn execute(&self, _call: HookMcpCall) -> BoxFuture<'_, anyhow::Result<HookMcpOutput>> {
+            async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(HookMcpOutput {
+                    result: codex_protocol::mcp::CallToolResult {
+                        content: vec![serde_json::json!({"type":"text","text":String::new()})],
+                        structured_content: None,
+                        meta: None,
+                        is_error: None,
+                    },
+                    source_tool_namespace: None,
+                })
+            }
+            .boxed()
+        }
+    }
+
+    let (mut engine, _, request, _, _) = executor_stop_hook_fixture();
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    engine.mcp_executor = Arc::new(BlockingMcpExecutor {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    });
+
+    let outcome = tokio::time::timeout(Duration::from_millis(100), engine.run_stop(request))
+        .await
+        .expect("executor hook must not delay Stop completion");
+    assert!(!outcome.should_block);
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("executor hook should start in the background");
+    release.notify_one();
 }
 
 #[tokio::test]
@@ -1995,13 +3135,17 @@ async fn mcp_tool_hooks_expand_event_input_and_apply_pre_tool_decisions() {
         turn_id: "turn-1".to_string(),
         subagent: None,
         cwd: cwd(),
+        tool_cwd: None,
         transcript_path: None,
         model: "gpt-test".to_string(),
         permission_mode: "default".to_string(),
         tool_name: "Bash".to_string(),
         matcher_aliases: Vec::new(),
         tool_use_id: "tool-1".to_string(),
+        parent_tool_use_id: None,
+        tool_target_is_remote: None,
         tool_input: serde_json::json!({ "command": "rm important.txt" }),
+        review_only: false,
     };
     let calls = Arc::new(Mutex::new(Vec::new()));
     let executor = StaticMcpExecutor {
@@ -2014,6 +3158,7 @@ async fn mcp_tool_hooks_expand_event_input_and_apply_pre_tool_decisions() {
             },
         })
         .to_string(),
+        outputs_by_tool: HashMap::new(),
     };
     let engine = ClaudeHooksEngine::new(
         /*enabled*/ true,
@@ -2045,13 +3190,123 @@ async fn mcp_tool_hooks_expand_event_input_and_apply_pre_tool_decisions() {
     assert_eq!(
         *calls.lock().expect("lock MCP calls"),
         vec![HookMcpCall {
+            expected_app_connector_id: None,
+            skip_dormant_repl_cleanup: false,
             server: "security".to_string(),
             tool: "scan".to_string(),
+            environment_id: None,
+            metadata: None,
             input: serde_json::from_value(serde_json::json!({
                 "command": "rm important.txt",
             }))
             .expect("object input"),
             timeout: Duration::from_secs(20),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn mcp_interrupt_hooks_expand_event_input_and_bound_timeout() {
+    let temp = tempdir().expect("create temp dir");
+    let config_path =
+        AbsolutePathBuf::try_from(temp.path().join("config.toml")).expect("absolute config path");
+    fs::write(
+        temp.path().join("hooks.json"),
+        serde_json::json!({
+            "hooks": {
+                "Interrupt": [{
+                    "hooks": [{
+                        "type": "mcp_tool",
+                        "server": "security",
+                        "tool": "notify",
+                        "input": {
+                            "event": "${hook_event_name}",
+                            "turn_id": "${turn_id}",
+                            "permission_mode": "${permission_mode}",
+                        },
+                        "timeout": 20,
+                    }],
+                }],
+            },
+        })
+        .to_string(),
+    )
+    .expect("write MCP Interrupt hooks.json");
+    let config_layer_stack = ConfigLayerStack::new(
+        vec![ConfigLayerEntry::new(
+            ConfigLayerSource::User {
+                file: config_path,
+                profile: None,
+            },
+            TomlValue::Table(Default::default()),
+        )],
+        ConfigRequirements::default(),
+        ConfigRequirementsToml::default(),
+    )
+    .expect("config layer stack");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let executor = StaticMcpExecutor {
+        calls: Arc::clone(&calls),
+        output: serde_json::json!({
+            "systemMessage": "interrupt observed",
+        })
+        .to_string(),
+        outputs_by_tool: HashMap::new(),
+    };
+    let engine = ClaudeHooksEngine::new(
+        /*enabled*/ true,
+        /*bypass_hook_trust*/ true,
+        Some(&config_layer_stack),
+        Vec::new(),
+        Vec::new(),
+        command_runtime(CommandShell {
+            program: String::new(),
+            args: Vec::new(),
+        }),
+        Arc::new(executor),
+    );
+    let outcome = engine
+        .run_interrupt(InterruptRequest {
+            session_id: ThreadId::new(),
+            turn_id: "turn-1".to_string(),
+            cwd: cwd(),
+            transcript_path: None,
+            model: "gpt-test".to_string(),
+            permission_mode: "default".to_string(),
+            request_metadata: None,
+        })
+        .await;
+
+    assert_eq!(outcome.hook_events.len(), 1);
+    assert_eq!(
+        outcome.hook_events[0].run.handler_type,
+        HookHandlerType::McpTool
+    );
+    assert_eq!(outcome.hook_events[0].run.status, HookRunStatus::Completed);
+    assert_eq!(
+        outcome.hook_events[0].run.entries,
+        vec![HookOutputEntry {
+            kind: HookOutputEntryKind::Warning,
+            text: "interrupt observed".to_string(),
+        }]
+    );
+    assert_eq!(
+        *calls.lock().expect("lock MCP calls"),
+        vec![HookMcpCall {
+            expected_app_connector_id: None,
+            skip_dormant_repl_cleanup: false,
+            server: "security".to_string(),
+            tool: "notify".to_string(),
+            environment_id: None,
+            metadata: None,
+            input: serde_json::from_value(serde_json::json!({
+                "event": "Interrupt",
+                "turn_id": "turn-1",
+                "permission_mode": "default",
+            }))
+            .expect("object input"),
+            timeout: Duration::from_secs(3),
         }]
     );
 }

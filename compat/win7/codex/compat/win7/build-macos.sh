@@ -24,17 +24,19 @@ exec "$LLVM_DIR/bin/clang" --ld-path="$LLD_DIR/bin/ld64.lld" "\$@"
 WRAPPER
 chmod +x "$WIN7_BUILD_DIR/bin/lld-link" "$WIN7_BUILD_DIR/host-clang"
 export PATH="$WIN7_BUILD_DIR/bin:$LLVM_DIR/bin:$LLD_DIR/bin:/opt/homebrew/bin:$PATH"
-export RUSTUP_TOOLCHAIN=1.95.0 RUSTC_BOOTSTRAP=1 CARGO_BUILD_JOBS=6
+export RUSTUP_TOOLCHAIN=1.99.1 RUSTC_BOOTSTRAP=1 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-6}
+export CFLAGS_x86_64_win7_windows_msvc="${CFLAGS_x86_64_win7_windows_msvc:-} -DCURL_ENABLE_NTLM"
 export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$WIN7_BUILD_DIR/host-clang"
 cd "$FORK_DIR/codex-rs"
 if [ -z "${LIB:-}" ]; then
+    cargo fetch --locked --target x86_64-win7-windows-msvc
     for WIN7_IMPORT_LIB in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/windows_x86_64_msvc-0.48.5/lib; do
         if [ -d "$WIN7_IMPORT_LIB" ]; then export LIB="$WIN7_IMPORT_LIB"; break; fi
     done
 fi
 "$CARGO_XWIN" rustc --target x86_64-win7-windows-msvc -Z build-std=std,panic_abort \
  -p codex-cli --bin codex --profile "$WIN7_PROFILE" --config profile.dev.debug=0 --config profile.dev.strip='"none"' \
- -- -C link-arg=/INCREMENTAL:NO
+ -- -C link-arg=/INCREMENTAL:NO -C "metadata=win7-$(shasum -a 256 "$WIN7_BUILD_DIR/imports.obj" | cut -c1-16)"
 WIN7_TARGET_DIR=${CARGO_TARGET_DIR:-"$FORK_DIR/codex-rs/target"}
 WIN7_OUTPUT_PROFILE=$WIN7_PROFILE
 if [ "$WIN7_OUTPUT_PROFILE" = dev ]; then WIN7_OUTPUT_PROFILE=debug; fi

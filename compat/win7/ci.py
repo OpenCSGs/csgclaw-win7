@@ -93,7 +93,12 @@ def win7_tools():
         shutil.rmtree(runtime)
     runtime.mkdir(parents=True)
     record = json.loads((COMPAT / 'ci-lock.json').read_text())['win7_runtime']
-    archive = download(record['url'], record['sha256'], 'codex-win7-runtime.tar.gz')
+    # An offline native acceptance build can supply the exact pinned bundle.
+    override = os.environ.get('CSGCLAW_WIN7_RUNTIME_ARCHIVE')
+    archive = (Path(override) if override else
+               download(record['url'], record['sha256'], 'codex-win7-' + record['sha256'][:16] + '.tar.gz'))
+    if digest(archive) != record['sha256']:
+        raise ValueError('Unverified Win7 runtime archive')
     allowed = set(lock['runtime']) | {'LICENSE.codex', 'NOTICE.codex'}
     with tarfile.open(archive) as bundle:
         entries = bundle.getmembers()

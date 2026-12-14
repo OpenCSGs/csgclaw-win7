@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use codex_prompts::render_review_exit_interrupted;
 use codex_prompts::render_review_exit_success;
-use codex_protocol::ResponseItemId;
 use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::items::ExitedReviewModeItem;
 use codex_protocol::items::TurnItem;
@@ -27,8 +26,8 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
 use codex_features::Feature;
-use codex_protocol::user_input::UserInput;
 use codex_thread_store::PersistContext;
+use codex_user_input::ResolvedUserInput;
 
 use super::SessionTask;
 use super::SessionTaskResult;
@@ -67,7 +66,9 @@ impl SessionTask for ReviewTask {
         for item in input {
             match item {
                 TurnInput::UserInput { mut content, .. } => user_input.append(&mut content),
-                TurnInput::ResponseItem(_) | TurnInput::InterAgentCommunication(_) => {}
+                TurnInput::ResponseItem(_)
+                | TurnInput::FunctionCallOutput(_)
+                | TurnInput::InterAgentCommunication(_) => {}
             }
         }
 
@@ -97,7 +98,7 @@ impl SessionTask for ReviewTask {
 async fn start_review_conversation(
     session: Arc<Session>,
     ctx: Arc<TurnContext>,
-    input: Vec<UserInput>,
+    input: Vec<ResolvedUserInput>,
     cancellation_token: CancellationToken,
 ) -> Option<async_channel::Receiver<Event>> {
     let config = ctx.config.clone();
@@ -121,7 +122,7 @@ async fn start_review_conversation(
     let model = config
         .review_model
         .clone()
-        .unwrap_or_else(|| ctx.model_info.slug.clone());
+        .unwrap_or_else(|| ctx.model_info().slug.clone());
     sub_agent_config.model = Some(model);
     (run_codex_thread_one_shot(
         sub_agent_config,
@@ -236,8 +237,11 @@ pub(crate) async fn exit_review_mode(
     session
         .record_conversation_items(
             &ctx,
+            ctx.model_info(),
             &[ResponseItem::Message {
-                id: Some(ResponseItemId::new("msg")),
+                status: None,
+                encrypted_content: None,
+                id: Some(session.context_ids.next_item("msg")),
                 role: "user".to_string(),
                 content: vec![ContentItem::InputText { text: user_message }],
                 phase: None,
@@ -255,10 +259,15 @@ pub(crate) async fn exit_review_mode(
     session
         .record_response_item_and_emit_turn_item(
             ctx.as_ref(),
+            ctx.model_info(),
             ResponseItem::Message {
-                id: Some(ResponseItemId::new("msg")),
+                status: None,
+                encrypted_content: None,
+                id: Some(session.context_ids.next_item("msg")),
                 role: "assistant".to_string(),
                 content: vec![ContentItem::OutputText {
+                    annotations: None,
+                    logprobs: None,
                     text: assistant_message,
                 }],
                 phase: None,

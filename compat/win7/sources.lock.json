@@ -1,12 +1,12 @@
 {
   "csgclaw": {
     "repository": "https://github.com/OpenCSGs/csgclaw.git",
-    "commit": "525453e4000ae38403529d8f7c555d9add3d70f4"
+    "commit": "b66a2ec704dd797873b4270bb553dca668ac4e69"
   },
   "codex": {
     "repository": "https://github.com/openai/codex.git",
-    "tag": "rust-v0.149.1",
-    "commit": "ff29a44391deccde0aba0f8390337d7f3c319ea4",
+    "tag": "rust-v0.177.4",
+    "commit": "50c90d2e9294930c2a5ee77eb106498f1e2a096e",
     "source_path": "compat/win7/codex"
   },
   "previous_port_commit": "edf39aba2e307766913e97ddcf1a0cbaa21463ed",
@@ -14,7 +14,7 @@
     "csgclaw.patch": "1c3396527c250fff6ccece2e52a05d08f8a662b243390ebc4c1a6e5382551699",
     "codex.patch": "c7d7927c1344bda05f8c81cce719a33c52e4b6e3901cf3728db281985d4a0342",
     "previous-desktop-port.patch": "27e44e27c96fb8004eb7690286305d14002d037b167a947a33e6305463491c04",
-    "test-stability.patch": "b6e297ff18802a4b3df9f02e0bd6e4af7d24cff4b5fc2150354cbb49f7181470",
+    "test-stability.patch": "55abff5cd67c9715428b0578bd1da305e7f482a35781901528765283d5279f60",
     "runtime-metadata-win7.patch": "2577ccfe6be26fe0ec59a438c30627bd3f003a7544e3662d71af008419e0cc25",
     "manager-skills-win7.patch": "daa498d0635d177e48d369729ab7b26ca8bf9a4b2dc7c510f0632a6334c88aa4",
     "inherited-job.patch": "bfe4416dcd80d8830fcdaa2c89e37509a4717a26905b775af57ff19d127fc903",
@@ -22,20 +22,22 @@
     "upstream-sync.patch": "551745a0b59605d407b4124ec2664f00e5f963d73189528685e7e28999fc8236",
     "win7-tls.patch": "9a52c642ff440bfae5ef62602e9071e90accff7c8893ff796430d71137af3a62",
     "feishu-tls.patch": "421e72fb6e4d466f4fc364d13707b5f0689d6d759fafe554a2e8ab9d1f1fd378",
-    "browser-startup-win7.patch": "74b4298720195649ba193f4ef6036526e0e68e0b192b4d98d05787f86f96cc82"
+    "browser-startup-win7.patch": "74b4298720195649ba193f4ef6036526e0e68e0b192b4d98d05787f86f96cc82",
+    "reliability.patch": "892a8d8c3dd365ab20fe90560a191eb097f6b0eac1e632225a87a4b71c4347cd",
+    "shared-job-test.patch": "5c6e8cb069d3eac7835529bf3c89ca64becb5939dd26b205a1786b3675615314"
   },
   "runtime": {
     "codex.exe": {
-      "bytes": 300060160,
-      "sha256": "0ce90becd690f4a901fbb7270e69d946f99e92af48512ef22e934b7b1a080527"
+      "bytes": 456195584,
+      "sha256": "43a55c44109f2066200469e391b202ad674df9fe51fa80224a4852867920187c"
     },
     "winpty.dll": {
-      "bytes": 257024,
-      "sha256": "bd04302d63fefe06de1bb6b82a3550f3ee2b11f52c54355e30841c1976122959"
+      "bytes": 259584,
+      "sha256": "082927e03d9da5e5d5eb52e6246f16371e37a821e8a1187afba960710df3cdd7"
     },
     "winpty-agent.exe": {
-      "bytes": 333312,
-      "sha256": "9b5b44c40f6bd673c3f91ce7cef4f6112fe0d9e478d52f829f8a90c0d9f1be15"
+      "bytes": 333824,
+      "sha256": "8fdd29b9c1374a496f93bb19b02a5be4559420b0d815d6789c13ba9d184980e2"
     },
     "LICENSE.winpty": {
       "bytes": 1085,
@@ -88,6 +90,7 @@
     "sha256": "8d01b742ca0e0f5b6d9eb73a2b650aaf5aeea4e060a6880bdfbf968d710793f7"
   },
   "csgclaw_extra_patches": [
+    "reliability.patch",
     "test-stability.patch",
     "runtime-metadata-win7.patch",
     "manager-skills-win7.patch",
@@ -95,7 +98,8 @@
     "windows-workflows.patch",
     "upstream-sync.patch",
     "win7-tls.patch",
-    "browser-startup-win7.patch"
+    "browser-startup-win7.patch",
+    "shared-job-test.patch"
   ],
   "installer": {
     "compiler": "NSIS",
@@ -126,5 +130,6 @@
       "cacert.pem": "427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285",
       "LICENSE.MPL-2.0": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
     }
-  }
+  },
+  "reliability_commit": "28402b195be419571bd3cffa1c3eef402df9a715"
 }
