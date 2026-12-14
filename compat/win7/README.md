@@ -5,7 +5,7 @@ See [the desktop build and acceptance guide](README.zh.md) for the complete Win7
 The repository root retains the CSGClaw upstream directory layout and sources.
 Win7 changes live here and are applied to an ignored build tree, rather than moving or duplicating application directories.
 The imported CSGClaw commit, Codex commit, patch digests and previously verified runtime digests are recorded in `sources.lock.json`.
-The current CSGClaw baseline is upstream `main` at `b66a2ec704dd797873b4270bb553dca668ac4e69` (2026-12-14).
+The current CSGClaw baseline is upstream `main` at `9c6109fbd852b3873ff828abac1d78124dfec4fa` (2026-12-14).
 HTTP OpenCSG login and its regression tests come directly from upstream PR #787; no duplicate compatibility patch is applied.
 Unrelated local work in the original CSGClaw checkout is excluded.
 
@@ -46,7 +46,7 @@ See [installer upgrades](INSTALLER-UPGRADE.zh.md) for repair, downgrade confirma
 It rejects incomplete or changed payloads and refuses to replace files while the installed application is running.
 The prepared Codex tree contains `compat/win7/build-macos.sh` and the pinned WinPTY build script.
 The Go toolchain is XTLS/go-win7 `patched-1.27.2`; current Go dependencies are retained.
-The pinned runtime set is Codex `rust-v0.177.4` plus our Win7 patch and matching WinPTY DLL/agent/license.
+The pinned runtime set is a release build of Codex `rust-v0.177.4` plus our Win7 patch and matching WinPTY DLL/agent/license.
 The backend records the application version, source commit and build time.
 The installer also includes Feishu CLI `1.0.97`, rebuilt from its checksum-pinned official source with the same Win7 Go SDK, and its pinned Skills.
 The connector imports this verified local package before trying an online download, so first connection does not depend on GitHub access or an incompatible ordinary Windows CLI.

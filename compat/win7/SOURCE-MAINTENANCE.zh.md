@@ -1,6 +1,6 @@
 # Win7 与主仓库的维护约定
 
-当前业务基线为主仓库 `main` 的原始提交 `b66a2ec704dd797873b4270bb553dca668ac4e69`（2026-12-14），Win7 默认构建版本为 `0.13.0-beta.4`。
+当前业务基线为主仓库 `main` 的原始提交 `9c6109fbd852b3873ff828abac1d78124dfec4fa`（2026-12-14），Win7 默认构建版本为 `0.13.0-beta.4`。
 Git 历史保留主仓库 main 的原始提交时间线，Win7 提交线性追加在选定的上游基线之后。
 Win7 适配提交按原顺序线性 rebase 到该基线之后，不创建 Win7 同步 merge commit。
 除用户授权的 `.github/workflows/release.yml` CI 入口外，所有 `compat/` 以外的跟踪文件与该上游基线完全一致。
@@ -219,10 +219,12 @@ Win7 源码、补丁、测试、依赖锁定及构建实现全部位于 `compat/
 
 ## 2026-12-14 共享 Codex 与可靠性适配
 
-本轮基于 b66a2ec7，通过 reliability.patch 纳入从 c482551d 到 28402b19 的八个开发提交，保持主仓库根目录不变。
+本轮基于 9c6109fb，通过 reliability.patch 纳入从 c482551d 到 28402b19 的八个开发提交，保持主仓库根目录不变。
 与上游已合入的任务闭环、身份隔离及 Auto 路由重叠处，保留问题等待标记、文件交付、显式结果优先级和重试时的模型选择。
 后续主仓库合入这批改动时，先比对差异，再删除已合入的补丁部分。
 共享 Codex 基于 rust-v0.177.4，构建工具链为 Rust 1.99.1 和专用 Win7 MSVC 目标。
+使用 `WIN7_PROFILE=release sh compat/win7/build-macos.sh` 在 Codex 源码根目录编译，从 `x86_64-win7-windows-msvc/release` 取出 Codex 和配套 WinPTY 文件。
+仅将通过 Win7 原生验证的同一组文件与 Codex 的 LICENSE、NOTICE 打包上传，分别核对归档和解包后的校验值。
 单个 Agent 停止后按线程释放 Win7 后台 Job，宿主退出时仍由系统兜底回收。
 标准执行使用 workspace-write 和 unelevated，禁止以关闭沙箱的方式解决工具运行错误。
 只读模式仅向运行时补充其已有私有目录作为临时目录，不向模型开放写工具。

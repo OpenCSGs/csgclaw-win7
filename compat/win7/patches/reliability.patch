@@ -1,8 +1,8 @@
 diff --git a/cli/app.go b/cli/app.go
-index f2fbbfcc..7986a04d 100644
+index fd2e4560..83b8adc5 100644
 --- a/cli/app.go
 +++ b/cli/app.go
-@@ -278,48 +278,6 @@ func (a *App) printVersion(output string) error {
+@@ -279,48 +279,6 @@ func (a *App) printVersion(output string) error {
  	return nil
  }
  
@@ -1827,10 +1827,10 @@ index 29072717..85fa7254 100644
 -	return http.StatusInternalServerError
 -}
 diff --git a/internal/api/connectors.go b/internal/api/connectors.go
-index 71faf4a9..50412a89 100644
+index fa8dc325..1321b21f 100644
 --- a/internal/api/connectors.go
 +++ b/internal/api/connectors.go
-@@ -321,10 +321,6 @@ func (h *Handler) lockGitLabConnectorSettings(appID string, config apps.Config,
+@@ -331,10 +331,6 @@ func (h *Handler) lockGitLabConnectorSettings(appID string, config apps.Config,
  	return h.gitLabConnectorMu.Unlock
  }
  
@@ -1892,18 +1892,10 @@ index 1667f7c0..3a4aadb5 100644
  		}
  		return &diagnosticSource{ID: sourceID, SenderName: name, Content: string(content), CreatedAt: message.CreatedAt, State: state, PrimaryAgentID: primary}
 diff --git a/internal/api/gateway_rate_limit_e2e_test.go b/internal/api/gateway_rate_limit_e2e_test.go
-index 1ec6a48a..e80a9e82 100644
+index 2414a7ba..bfdacba4 100644
 --- a/internal/api/gateway_rate_limit_e2e_test.go
 +++ b/internal/api/gateway_rate_limit_e2e_test.go
-@@ -11,6 +11,7 @@ import (
- 	"strings"
- 	"sync/atomic"
- 	"testing"
-+	"time"
- 
- 	"csgclaw/internal/activity"
- 	"csgclaw/internal/agentengine"
-@@ -121,7 +122,7 @@ func TestMockAIGateway429E2E(t *testing.T) {
+@@ -121,7 +121,7 @@ func TestMockAIGateway429E2E(t *testing.T) {
  		{
  			name: "user_global_rpm_exceeded_parses_message_retry_after",
  			responses: []mockGatewayResponse{
@@ -1912,7 +1904,7 @@ index 1ec6a48a..e80a9e82 100644
  			},
  			wantAttempts:      1,
  			wantTurnStatus:    "failed",
-@@ -129,13 +130,13 @@ func TestMockAIGateway429E2E(t *testing.T) {
+@@ -129,13 +129,13 @@ func TestMockAIGateway429E2E(t *testing.T) {
  			wantCode:          "user_g_rate_limit_exceeded",
  			wantErrorCode:     "user_g_rate_limit_exceeded",
  			wantErrorContains: "全局请求速率超限",
@@ -1929,7 +1921,7 @@ index 1ec6a48a..e80a9e82 100644
  			},
  			wantAttempts:      1,
  			wantTurnStatus:    "failed",
-@@ -143,8 +144,8 @@ func TestMockAIGateway429E2E(t *testing.T) {
+@@ -143,8 +143,8 @@ func TestMockAIGateway429E2E(t *testing.T) {
  			wantCode:          "user_rate_limit_exceeded",
  			wantErrorCode:     "user_rate_limit_exceeded",
  			wantErrorContains: "当前模型请求速率超限",
@@ -1940,20 +1932,6 @@ index 1ec6a48a..e80a9e82 100644
  		},
  		{
  			name: "token_plan_tokens_exhausted_no_retry",
-@@ -240,6 +241,13 @@ func TestMockAIGateway429E2E(t *testing.T) {
- 			if err != nil {
- 				t.Fatal(err)
- 			}
-+			t.Cleanup(func() {
-+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-+				defer cancel()
-+				if err := imService.Diagnostics().Flush(ctx); err != nil {
-+					t.Error(err)
-+				}
-+			})
- 			store, err := delivery.NewIMTranscriptStore(imService, participants, engine)
- 			if err != nil {
- 				t.Fatal(err)
 diff --git a/internal/api/ha_conversation_test.go b/internal/api/ha_conversation_test.go
 new file mode 100644
 index 00000000..0e7cce42
@@ -1988,10 +1966,10 @@ index 00000000..0e7cce42
 +	}
 +}
 diff --git a/internal/api/handler.go b/internal/api/handler.go
-index d8925372..832147d3 100644
+index 8afc2a0c..096f7fbb 100644
 --- a/internal/api/handler.go
 +++ b/internal/api/handler.go
-@@ -173,13 +173,6 @@ var locateCodexCLI = func() (string, error) {
+@@ -175,13 +175,6 @@ var locateCodexCLI = func() (string, error) {
  	return codexcli.BundledPath()
  }
  
@@ -2005,7 +1983,7 @@ index d8925372..832147d3 100644
  type imBootstrapResponse struct {
  	CurrentUserID      string    `json:"current_user_id"`
  	Users              []im.User `json:"users"`
-@@ -1897,6 +1890,10 @@ func writeAgentOperationErrorWithBillingURL(w http.ResponseWriter, err error, de
+@@ -1899,6 +1892,10 @@ func writeAgentOperationErrorWithBillingURL(w http.ResponseWriter, err error, de
  		writeCodedAPIError(w, http.StatusServiceUnavailable, driveworkspace.ErrMountUnavailable.Error(), err.Error())
  		return
  	}
@@ -2016,7 +1994,7 @@ index d8925372..832147d3 100644
  	if errors.Is(err, im.ErrAgentIdentityDeleted) {
  		writeCodedAPIError(w, http.StatusConflict, "agent_identity_deleted", err.Error())
  		return
-@@ -2475,7 +2472,7 @@ func (h *Handler) handleMessages(w http.ResponseWriter, r *http.Request) {
+@@ -2477,7 +2474,7 @@ func (h *Handler) handleMessages(w http.ResponseWriter, r *http.Request) {
  			return
  		}
  		if appRequestAgentID(r) != "" && h.im != nil {
@@ -2025,7 +2003,7 @@ index d8925372..832147d3 100644
  				public := messages[:0]
  				for _, message := range messages {
  					if !im.IsAgentActivityMessage(message) {
-@@ -2701,7 +2698,7 @@ func (h *Handler) handleLocalRoomByID(w http.ResponseWriter, r *http.Request, id
+@@ -2703,7 +2700,7 @@ func (h *Handler) handleLocalRoomByID(w http.ResponseWriter, r *http.Request, id
  		return
  	}
  
@@ -2034,7 +2012,7 @@ index d8925372..832147d3 100644
  		h.cloudTaskMu.Lock()
  		defer h.cloudTaskMu.Unlock()
  	}
-@@ -2818,7 +2815,7 @@ func (h *Handler) handleClearRoomMessages(w http.ResponseWriter, r *http.Request
+@@ -2820,7 +2817,7 @@ func (h *Handler) handleClearRoomMessages(w http.ResponseWriter, r *http.Request
  		return
  	}
  
@@ -2043,7 +2021,7 @@ index d8925372..832147d3 100644
  		h.cloudTaskMu.Lock()
  		defer h.cloudTaskMu.Unlock()
  		if !h.allowRoomManagement(w, roomID) {
-@@ -2907,7 +2904,7 @@ func (h *Handler) handleRoomMemberDeletePath(w http.ResponseWriter, r *http.Requ
+@@ -2909,7 +2906,7 @@ func (h *Handler) handleRoomMemberDeletePath(w http.ResponseWriter, r *http.Requ
  		Locale:    req.Locale,
  	}
  
@@ -2052,7 +2030,7 @@ index d8925372..832147d3 100644
  		writeAgentSessionError(w, 409, "relay_task_text_only", "cloud task members cannot be changed", nil)
  		return
  	}
-@@ -2916,7 +2913,7 @@ func (h *Handler) handleRoomMemberDeletePath(w http.ResponseWriter, r *http.Requ
+@@ -2918,7 +2915,7 @@ func (h *Handler) handleRoomMemberDeletePath(w http.ResponseWriter, r *http.Requ
  	}
  
  	if h.im != nil && h.roomTaskSvc != nil {
@@ -2061,7 +2039,7 @@ index d8925372..832147d3 100644
  			for _, member := range serviceReq.UserIDs {
  				if h.participantBridgeTargetForRoomMember(member).matches(current.ManagerID) {
  					http.Error(w, "cannot remove the collaboration manager", http.StatusConflict)
-@@ -2934,7 +2931,7 @@ func (h *Handler) handleRoomMemberDeletePath(w http.ResponseWriter, r *http.Requ
+@@ -2936,7 +2933,7 @@ func (h *Handler) handleRoomMemberDeletePath(w http.ResponseWriter, r *http.Requ
  	var room im.Room
  	autonomous := false
  	if h.autonomousTasks != nil && h.im != nil {
@@ -2070,7 +2048,7 @@ index d8925372..832147d3 100644
  		autonomous = ok && current.UsesUnreadNotifications()
  	}
  	removeMembers := func() error {
-@@ -2968,15 +2965,6 @@ func (h *Handler) handleRoomMemberDeletePath(w http.ResponseWriter, r *http.Requ
+@@ -2970,15 +2967,6 @@ func (h *Handler) handleRoomMemberDeletePath(w http.ResponseWriter, r *http.Requ
  	writeJSON(w, http.StatusOK, room)
  }
  
@@ -2086,7 +2064,7 @@ index d8925372..832147d3 100644
  func (h *Handler) handleLocalUserByID(w http.ResponseWriter, r *http.Request, id string) {
  	if h.im == nil {
  		http.Error(w, "im service is not configured", http.StatusServiceUnavailable)
-@@ -3302,16 +3290,6 @@ func roomHasMemberAlias(svc *im.Service, members []string, id string) bool {
+@@ -3304,16 +3292,6 @@ func roomHasMemberAlias(svc *im.Service, members []string, id string) bool {
  	return false
  }
  
@@ -2103,7 +2081,7 @@ index d8925372..832147d3 100644
  func (h *Handler) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
  	receivedAt := time.Now()
  	channel, ok := h.requireLocalChannel(w)
-@@ -3372,7 +3350,7 @@ func (h *Handler) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
+@@ -3374,7 +3352,7 @@ func (h *Handler) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
  	}
  
  	if h.im != nil {
@@ -2112,7 +2090,7 @@ index d8925372..832147d3 100644
  			serviceReq.SenderID = h.im.ResolveUserID(serviceReq.SenderID)
  			if len(req.FileReferences) > 0 || serviceReq.RelatesTo != nil || serviceReq.SenderID != room.CreatedBy {
  				writeAgentSessionError(w, 400, "relay_task_text_only", "only the task creator can send messages, and file references and threads are unsupported", nil)
-@@ -3413,7 +3391,7 @@ func (h *Handler) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
+@@ -3415,7 +3393,7 @@ func (h *Handler) handleCreateMessage(w http.ResponseWriter, r *http.Request) {
  			}
  			h.cloudTaskMu.Lock()
  			defer h.cloudTaskMu.Unlock()
@@ -2121,7 +2099,7 @@ index d8925372..832147d3 100644
  			if !found || current.CloudAgent == nil || current.CreatedBy != room.CreatedBy ||
  				*current.CloudAgent != *room.CloudAgent {
  				writeAgentSessionError(w, http.StatusConflict, "relay_chat_reference_unavailable", "cloud task changed during attachment preflight", nil)
-@@ -3575,22 +3553,6 @@ func (h *Handler) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
+@@ -3577,22 +3555,6 @@ func (h *Handler) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
  	writeJSON(w, http.StatusCreated, room)
  }
  
@@ -2144,7 +2122,7 @@ index d8925372..832147d3 100644
  func (h *Handler) handleIMRoomMembers(w http.ResponseWriter, r *http.Request) {
  	if r.Method != http.MethodPost {
  		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-@@ -3627,7 +3589,7 @@ func (h *Handler) handleAddRoomMembers(w http.ResponseWriter, r *http.Request, p
+@@ -3629,7 +3591,7 @@ func (h *Handler) handleAddRoomMembers(w http.ResponseWriter, r *http.Request, p
  	serviceReq.InviterID = h.resolveCSGClawParticipantUserID(serviceReq.InviterID)
  	serviceReq.UserIDs = h.resolveCSGClawParticipantUserIDs(serviceReq.UserIDs)
  
@@ -2153,7 +2131,7 @@ index d8925372..832147d3 100644
  		writeAgentSessionError(w, 409, "relay_task_text_only", "cloud task members cannot be changed", nil)
  		return
  	}
-@@ -3747,17 +3709,6 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
+@@ -3749,17 +3711,6 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
  	_ = json.NewEncoder(w).Encode(data)
  }
  
@@ -2171,7 +2149,7 @@ index d8925372..832147d3 100644
  func roomIDFromQuery(r *http.Request) (string, error) {
  	roomID := strings.TrimSpace(r.URL.Query().Get("room_id"))
  	if roomID == "" {
-@@ -3843,14 +3794,6 @@ func localUserIDFromAny(id string) string {
+@@ -3845,14 +3796,6 @@ func localUserIDFromAny(id string) string {
  	return "user-" + suffix
  }
  
@@ -2186,7 +2164,7 @@ index d8925372..832147d3 100644
  func (h *Handler) presentAgentsForRequest(r *http.Request, items []agent.Agent) []agentResponse {
  	out := make([]agentResponse, 0, len(items))
  	for _, item := range items {
-@@ -4405,7 +4348,7 @@ func (h *Handler) handleTeamRoomCommand(ctx context.Context, roomID string, send
+@@ -4407,7 +4350,7 @@ func (h *Handler) handleTeamRoomCommand(ctx context.Context, roomID string, send
  		return
  	}
  	if h.im != nil {
@@ -3129,7 +3107,7 @@ index c38f4166..8d571e37 100644
  			MaterializeMCPServers: func(ctx context.Context, agentID string, servers map[string]any) (map[string]any, error) {
  				return s.MaterializeRuntimeMCPServers(ctx, agent.RuntimeKindCodex, agentID, servers)
 diff --git a/internal/apps/gateway.go b/internal/apps/gateway.go
-index 8e1bad0f..892f6e7c 100644
+index 1c742d1b..d8be70c4 100644
 --- a/internal/apps/gateway.go
 +++ b/internal/apps/gateway.go
 @@ -2,19 +2,32 @@ package apps
@@ -3165,34 +3143,34 @@ index 8e1bad0f..892f6e7c 100644
  type platformTool struct {
  	tool    *mcp.Tool
  	handler mcp.ToolHandler
-@@ -32,7 +45,7 @@ func (s *Service) gatewayLocked(agentID string) *gateway {
- 		return g
- 	}
- 	server := mcp.NewServer(&mcp.Implementation{Name: "csgclaw", Version: "1.0.0"}, &mcp.ServerOptions{Logger: quietLogger})
+@@ -43,7 +56,7 @@ func (s *Service) gatewayLocked(agentID string) *gateway {
+ 			return next(ctx, method, req)
+ 		}
+ 	})
 -	g := &gateway{server: server, revision: uint64(time.Now().UnixNano()), readOnly: s.isReadOnly(agentID), platformTools: map[string]platformTool{}}
 +	g := &gateway{server: server, revision: catalogRevision.Add(1), readOnly: s.isReadOnly(agentID), platformTools: map[string]platformTool{}}
  	transport := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{JSONResponse: true, SessionTimeout: 30 * time.Minute, Logger: quietLogger})
  	g.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.refreshReadOnly(agentID); transport.ServeHTTP(w, r) })
  	s.gateways[agentID] = g
-@@ -66,7 +79,7 @@ func (s *Service) RegisterTool(agentID string, tool *mcp.Tool, handler mcp.ToolH
- 	if !g.readOnly || toolReadOnly(tool) {
- 		g.server.AddTool(tool, wrapped)
- 	}
+@@ -68,7 +81,7 @@ func (s *Service) RegisterTool(agentID string, tool *mcp.Tool, handler mcp.ToolH
+ 	s.mu.Lock()
+ 	g := s.gatewayLocked(agentID)
+ 	s.registerToolLocked(g, agentID, tool, handler)
 -	g.revision++
 +	g.revision = catalogRevision.Add(1)
  	s.mu.Unlock()
  }
  
-@@ -94,7 +107,7 @@ func (s *Service) refreshReadOnly(agentID string) {
+@@ -119,7 +132,7 @@ func (s *Service) refreshAppsLocked(agentID string, g *gateway) {
  			}
  		}
  	}
 -	g.revision++
 +	g.revision = catalogRevision.Add(1)
- 	revision := g.revision
- 	s.mu.Unlock()
- 	// A profile change may be observed during the runtime's own MCP reload.
-@@ -139,7 +152,7 @@ func (s *Service) detachConnectionLocked(e *entry) uint64 {
+ }
+ 
+ func (s *Service) notify(agentID string, revision uint64) {
+@@ -159,7 +172,7 @@ func (s *Service) detachConnectionLocked(e *entry) uint64 {
  	}
  	g := s.gatewayLocked(e.record.AgentID)
  	g.server.RemoveTools(conn.toolNames...)
@@ -3201,24 +3179,24 @@ index 8e1bad0f..892f6e7c 100644
  	return g.revision
  }
  
-@@ -154,7 +167,7 @@ func (s *Service) attachLocked(e *entry) uint64 {
- 		if !g.readOnly || slices.ContainsFunc(conn.tools, toolReadOnly) {
- 			s.attachGitLabToolsLocked(e, g)
- 		}
--		g.revision++
-+		g.revision = catalogRevision.Add(1)
- 		return g.revision
+@@ -170,7 +183,7 @@ func (s *Service) attachLocked(e *entry) uint64 {
  	}
- 	for _, upstream := range conn.tools {
-@@ -173,7 +186,7 @@ func (s *Service) attachLocked(e *entry) uint64 {
- 		})
- 		conn.toolNames = append(conn.toolNames, tool.Name)
- 	}
+ 	g := s.gatewayLocked(e.record.AgentID)
+ 	s.attachToolsLocked(e, g)
 -	g.revision++
 +	g.revision = catalogRevision.Add(1)
  	return g.revision
  }
  
+@@ -389,7 +402,7 @@ func (s *Service) ReplacePlatformTools(agentID string, registrations []PlatformR
+ 		g.readOnly = readOnly
+ 		s.refreshAppsLocked(agentID, g)
+ 	} else {
+-		g.revision++
++		g.revision = catalogRevision.Add(1)
+ 	}
+ 	previous := g.platformTools
+ 	g.platformTools = make(map[string]platformTool, len(registrations))
 diff --git a/internal/auth/aigateway.go b/internal/auth/aigateway.go
 index 8d07de10..a2dd244d 100644
 --- a/internal/auth/aigateway.go
@@ -9043,10 +9021,10 @@ index 9465f147..43057c0f 100644
  		}
  		out.SidebarMessages = append(out.SidebarMessages, preview)
 diff --git a/internal/llm/diagnostics.go b/internal/llm/diagnostics.go
-index e02a1c9b..59451ad8 100644
+index c2f84942..539b4b96 100644
 --- a/internal/llm/diagnostics.go
 +++ b/internal/llm/diagnostics.go
-@@ -164,6 +164,7 @@ func (b *modelIdleBody) Close() error {
+@@ -214,6 +214,7 @@ func (b *modelIdleBody) Close() error {
  
  type observedModelBody struct {
  	io.ReadCloser
@@ -9054,7 +9032,7 @@ index e02a1c9b..59451ad8 100644
  	mu             sync.Mutex
  	stream         bool
  	line           []byte
-@@ -224,6 +225,9 @@ func (b *observedModelBody) Read(p []byte) (int, error) {
+@@ -274,6 +275,9 @@ func (b *observedModelBody) Read(p []byte) (int, error) {
  func (b *observedModelBody) Close() error {
  	err := b.ReadCloser.Close()
  	b.ended.Do(func() {
@@ -9064,7 +9042,7 @@ index e02a1c9b..59451ad8 100644
  		status := "interrupted"
  		if err != nil || b.failed() {
  			status = "failed"
-@@ -236,6 +240,9 @@ func (b *observedModelBody) Close() error {
+@@ -286,6 +290,9 @@ func (b *observedModelBody) Close() error {
  }
  
  func (b *observedModelBody) complete(outcome string, err error) {
@@ -9838,7 +9816,7 @@ index 69619bf9..594bfd9a 100644
  		}
  	}
 diff --git a/internal/llm/model_request.go b/internal/llm/model_request.go
-index 578afe03..afed2303 100644
+index 8b90d4a7..7b43b4ee 100644
 --- a/internal/llm/model_request.go
 +++ b/internal/llm/model_request.go
 @@ -3,6 +3,7 @@ package llm
@@ -9857,7 +9835,7 @@ index 578afe03..afed2303 100644
  	"time"
  )
  
-@@ -28,10 +30,16 @@ func (s *Service) modelRequest(req *http.Request, stream bool) (*http.Response,
+@@ -42,10 +44,16 @@ func (s *Service) modelRequest(req *http.Request, stream bool) (*http.Response,
  }
  
  func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Request, stream bool) (*http.Response, error) {
@@ -9875,8 +9853,8 @@ index 578afe03..afed2303 100644
  	if managed {
  		// Preserve client policies, including the CSGHub gateway redirect guard.
  		tracedClient := *client
-@@ -43,8 +51,28 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
- 		route = s.autoRoutes.bind(req)
+@@ -53,13 +61,39 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
+ 		client = &tracedClient
  	}
  	connectionFailed := false
 +	var waited time.Duration
@@ -9901,12 +9879,7 @@ index 578afe03..afed2303 100644
 +			}
 +			waited += time.Since(start)
 +		}
- 		if route != nil {
- 			route.apply(req.Header)
- 		}
-@@ -53,9 +81,15 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
- 			route.observe(response.Header)
- 		}
+ 		response, err := s.modelRequestAttempt(client, req, stream)
  		if original.Context().Err() != nil {
 +			if release != nil {
 +				release()
@@ -9920,7 +9893,7 @@ index 578afe03..afed2303 100644
  			if recovery.State != "" {
  				recovery.State, recovery.RetryAt = "recovered", nil
  				recovery.GatewayRequestID = upstreamRequestID(response.Header)
-@@ -69,6 +103,7 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
+@@ -73,6 +107,7 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
  		}
  		delay := 250 * time.Millisecond << attempt
  		retry := false
@@ -9928,7 +9901,7 @@ index 578afe03..afed2303 100644
  		waitLimitExceeded := false
  		canReplay := attempt < attempts-1 && (original.Body == nil || original.GetBody != nil)
  		var body []byte
-@@ -79,6 +114,9 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
+@@ -83,6 +118,9 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
  			var readErr error
  			body, readErr = peekModelError(response)
  			if readErr != nil {
@@ -9938,7 +9911,7 @@ index 578afe03..afed2303 100644
  				if exchange != nil {
  					failure := modelRequestFailure(original.Context(), response, nil, readErr)
  					exchange.failure.Store(&failure)
-@@ -95,12 +133,15 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
+@@ -99,12 +137,15 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
  				} `json:"error"`
  			}
  			decodeErr := json.Unmarshal(body, &failure)
@@ -9959,7 +9932,7 @@ index 578afe03..afed2303 100644
  					delay = max(delay, retryAfter)
  					retry = delay <= 30*time.Second
  				}
-@@ -108,12 +149,20 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
+@@ -112,12 +153,20 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
  				retry = transientTLSFailure(failure.Error.Message)
  			}
  		}
@@ -9982,7 +9955,7 @@ index 578afe03..afed2303 100644
  				}
  				exchange.failure.Store(&status)
  			}
-@@ -133,6 +182,7 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
+@@ -137,6 +186,7 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
  		if err := waitForModelRetry(original.Context(), delay); err != nil {
  			return nil, err
  		}
@@ -9990,7 +9963,7 @@ index 578afe03..afed2303 100644
  		req = original.Clone(original.Context())
  		if original.GetBody != nil {
  			req.Body, err = original.GetBody()
-@@ -143,14 +193,56 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
+@@ -147,14 +197,56 @@ func (s *Service) modelRequestWithRecovery(client *http.Client, req *http.Reques
  	}
  }
  
@@ -10054,7 +10027,7 @@ index 578afe03..afed2303 100644
  
  func modelRetryAfter(header string, resetSeconds int, message string, now time.Time) time.Duration {
 diff --git a/internal/llm/model_request_test.go b/internal/llm/model_request_test.go
-index b868d6a8..dc8f1843 100644
+index 912f55be..16babe5a 100644
 --- a/internal/llm/model_request_test.go
 +++ b/internal/llm/model_request_test.go
 @@ -7,9 +7,11 @@ import (
@@ -10207,10 +10180,10 @@ index b868d6a8..dc8f1843 100644
  	const delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
  	for _, test := range []struct {
 diff --git a/internal/llm/request_diagnostics.go b/internal/llm/request_diagnostics.go
-index 79f67f89..4651d9ea 100644
+index 6b368710..041d7345 100644
 --- a/internal/llm/request_diagnostics.go
 +++ b/internal/llm/request_diagnostics.go
-@@ -36,7 +36,24 @@ type modelRequestContext struct{ id, agent, provider, model, runtimeModel string
+@@ -44,7 +44,24 @@ type modelRequestContext struct{ id, agent, provider, model, runtimeModel string
  type nativeRequestContextKey struct{}
  type nativeRequestContext struct{ session, turn string }
  
@@ -10235,7 +10208,7 @@ index 79f67f89..4651d9ea 100644
  	if agent.NormalizeModelProviderID(profile.ModelProviderID) == agent.ModelProviderIDOpenCSG || profile.Provider == agent.ProviderCSGHub || profile.Provider == agent.ProviderOpenCSG {
  		return true
  	}
-@@ -100,6 +117,9 @@ func modelRequestLogAttrs(req *http.Request) []any {
+@@ -109,6 +126,9 @@ func modelRequestLogAttrs(req *http.Request) []any {
  	metadata, _ := req.Context().Value(modelRequestContextKey{}).(modelRequestContext)
  	native, _ := req.Context().Value(nativeRequestContextKey{}).(nativeRequestContext)
  	attrs := []any{"request_id", metadata.id, "agent_id", metadata.agent, "model_provider", metadata.provider, "model", metadata.model, "runtime_model", metadata.runtimeModel, "operation", req.URL.Path, "upstream_host", req.URL.Host, "request_bytes", req.ContentLength, "app_version", version.Version, "app_commit", version.Commit}
@@ -10363,32 +10336,18 @@ index 70a52f39..d6efba13 100644
  	if err != nil {
  		return "", err
 diff --git a/internal/llm/tool_reasoning_test.go b/internal/llm/tool_reasoning_test.go
-index d84d4311..04da7542 100644
+index fb02a65b..66a33e66 100644
 --- a/internal/llm/tool_reasoning_test.go
 +++ b/internal/llm/tool_reasoning_test.go
-@@ -9,6 +9,7 @@ import (
- 	"testing"
- 
- 	agent "csgclaw/internal/agentengine/agents"
-+	"csgclaw/internal/cliproxy"
- 	"csgclaw/internal/config"
- )
- 
-@@ -33,9 +34,12 @@ func TestResponsesPreservesExplicitReasoningAndTools(t *testing.T) {
- 		io.WriteString(w, `{"object":"response","status":"completed","output":[]}`)
- 	}))
- 	defer upstream.Close()
--	old := embeddedCLIProxyProviderBaseURL
-+	old, oldAuth := embeddedCLIProxyProviderBaseURL, embeddedCLIProxyAuthStatus
-+	embeddedCLIProxyAuthStatus = func(context.Context, string) (cliproxy.AuthStatus, error) {
+@@ -39,7 +39,7 @@ func TestResponsesPreservesExplicitReasoningAndTools(t *testing.T) {
+ 		embeddedCLIProxyProviderBaseURL, embeddedCLIProxyAuthStatus = oldBase, oldAuth
+ 	})
+ 	embeddedCLIProxyAuthStatus = func(context.Context, string) (cliproxy.AuthStatus, error) {
+-		return cliproxy.AuthStatus{Authenticated: true}, nil
 +		return cliproxy.AuthStatus{Provider: "codex", Authenticated: true}, nil
-+	}
+ 	}
  	embeddedCLIProxyProviderBaseURL = func(context.Context, string) (string, error) { return upstream.URL, nil }
--	defer func() { embeddedCLIProxyProviderBaseURL = old }()
-+	defer func() { embeddedCLIProxyProviderBaseURL, embeddedCLIProxyAuthStatus = old, oldAuth }()
  	service := NewService(config.ModelConfig{}, nil)
- 	response, err := service.forwardRemoteResponses(context.Background(), agent.AgentProfile{Provider: agent.ProviderCodex, ModelID: "gpt-6-luna"}, []byte(`{"input":"OK","reasoning":{"effort":"minimal"},"tools":[{"type":"web_search"},{"type":"function","name":"lookup"}]}`))
- 	if err != nil {
 diff --git a/internal/onboard/detect.go b/internal/onboard/detect.go
 index cc7ea573..3fa135b8 100644
 --- a/internal/onboard/detect.go
@@ -10736,7 +10695,7 @@ index 00000000..0884cd77
 +	return nil
 +}
 diff --git a/internal/roomtask/context_projection.go b/internal/roomtask/context_projection.go
-index e830e48a..9ea765a2 100644
+index c50e288e..df29c453 100644
 --- a/internal/roomtask/context_projection.go
 +++ b/internal/roomtask/context_projection.go
 @@ -26,6 +26,7 @@ type TurnContextRequest struct {
@@ -11407,10 +11366,10 @@ index 4e46633e..10d26af7 100644
  		t.Fatal("prompt kept waiting after the worker exited")
  	}
 diff --git a/internal/runtime/codex/appserver_manager.go b/internal/runtime/codex/appserver_manager.go
-index ac034310..b76821cf 100644
+index e594cbf7..40bf3de7 100644
 --- a/internal/runtime/codex/appserver_manager.go
 +++ b/internal/runtime/codex/appserver_manager.go
-@@ -55,6 +55,9 @@ var appServerStopTimeout = 3 * time.Second
+@@ -54,6 +54,9 @@ var appServerStopTimeout = 3 * time.Second
  var appServerCommandContext = codexcli.AppServerCommandContextWithOverrides
  
  type appServerManager struct {
@@ -11420,7 +11379,7 @@ index ac034310..b76821cf 100644
  	deps      managerDeps
  	hydrateMu sync.Mutex
  	mu        sync.RWMutex
-@@ -72,6 +75,9 @@ func (m *appServerManager) Close() error {
+@@ -71,6 +74,9 @@ func (m *appServerManager) Close() error {
  	if m == nil {
  		return nil
  	}
@@ -11430,7 +11389,7 @@ index ac034310..b76821cf 100644
  	m.mu.RLock()
  	runtimeIDs := make([]string, 0, len(m.sessions))
  	for runtimeID := range m.sessions {
-@@ -103,6 +109,9 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
+@@ -102,6 +108,9 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
  		return nil, fmt.Errorf("runtime id is required")
  	}
  	spec.Profile = spec.Profile.Normalized()
@@ -11440,7 +11399,7 @@ index ac034310..b76821cf 100644
  
  	m.mu.RLock()
  	current := m.sessions[spec.RuntimeID]
-@@ -139,6 +148,9 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
+@@ -138,6 +147,9 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
  		return nil, fmt.Errorf("prepare Runtime extension environment: %w", err)
  	}
  	overrides := append(appServerOverrides(spec), telemetry.overrides()...)
@@ -11450,7 +11409,7 @@ index ac034310..b76821cf 100644
  	if len(extensionDigests) > 0 && spec.ExecutionMode != ExecutionModeReadOnly {
  		// Keep managed commands independent of login scripts and shell snapshots.
  		overrides = append(overrides, "--config", "allow_login_shell=false")
-@@ -198,6 +210,61 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
+@@ -197,6 +209,61 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
  	appClient := newAppServerClient(stdin, logger)
  	appClient.logInfo("Codex process started", "runtime_id", spec.RuntimeID, "pid", cmd.Process.Pid,
  		"duration_ms", time.Since(startedAt).Milliseconds())
@@ -11512,7 +11471,7 @@ index ac034310..b76821cf 100644
  	conversationSessions := cloneConversationSessions(spec.ConversationSessions)
  	if conversationSessions == nil {
  		conversationSessions = make(map[string]string)
-@@ -208,13 +275,8 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
+@@ -207,13 +274,8 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
  			filePublishingThreads[threadID] = true
  		}
  	}
@@ -11527,7 +11486,7 @@ index ac034310..b76821cf 100644
  		done:                  make(chan struct{}),
  		spec:                  spec,
  		appClient:             appClient,
-@@ -234,34 +296,11 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
+@@ -233,34 +295,11 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
  		agentMessagePhases:    make(map[string]string),
  		agentMessageStreams:   make(map[string]*assistantStructuredOutputStream),
  	}
@@ -11565,7 +11524,7 @@ index ac034310..b76821cf 100644
  		PreserveSkills:                 spec.PreserveSkills,
  		RuntimeID:                      spec.RuntimeID,
  		AgentID:                        spec.AgentID,
-@@ -273,7 +312,7 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
+@@ -272,7 +311,7 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
  		HomeDir:                        spec.HomeDir,
  		CodexHomeDir:                   spec.CodexHomeDir,
  		StderrPath:                     spec.StderrPath,
@@ -11574,7 +11533,7 @@ index ac034310..b76821cf 100644
  		CreatedAt:                      now,
  		StartedAt:                      now,
  		ConversationSessions:           cloneConversationSessions(spec.ConversationSessions),
-@@ -281,14 +320,6 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
+@@ -280,14 +319,6 @@ func (m *appServerManager) Start(ctx context.Context, spec SessionSpec) (*Sessio
  		FilePublishingConversations:    cloneFilePublishingConversations(spec.FilePublishingConversations),
  		ConversationProfileFingerprint: strings.TrimSpace(spec.ConversationProfileFingerprint),
  	}
@@ -11589,7 +11548,7 @@ index ac034310..b76821cf 100644
  }
  
  func (m *appServerManager) disableSystemSkills(ctx context.Context, live *liveSession) error {
-@@ -316,6 +347,9 @@ func (m *appServerManager) disableSystemSkills(ctx context.Context, live *liveSe
+@@ -315,6 +346,9 @@ func (m *appServerManager) disableSystemSkills(ctx context.Context, live *liveSe
  }
  
  func (m *appServerManager) Stop(ctx context.Context, handle SessionHandle) error {
@@ -11599,7 +11558,7 @@ index ac034310..b76821cf 100644
  	runtimeID := strings.TrimSpace(handle.RuntimeID)
  	m.mu.RLock()
  	live := m.sessions[runtimeID]
-@@ -323,6 +357,7 @@ func (m *appServerManager) Stop(ctx context.Context, handle SessionHandle) error
+@@ -322,6 +356,7 @@ func (m *appServerManager) Stop(ctx context.Context, handle SessionHandle) error
  	if live == nil {
  		return os.ErrNotExist
  	}
@@ -11607,7 +11566,7 @@ index ac034310..b76821cf 100644
  	if m.deps.Permission != nil {
  		m.deps.Permission.CancelSession(runtimeID, "")
  	}
-@@ -399,6 +434,17 @@ func (m *appServerManager) Prompt(ctx context.Context, handle SessionHandle, req
+@@ -398,6 +433,17 @@ func (m *appServerManager) Prompt(ctx context.Context, handle SessionHandle, req
  	if err != nil {
  		return PromptResponse{}, err
  	}
@@ -11625,7 +11584,7 @@ index ac034310..b76821cf 100644
  	if m.deps.BeforePrompt != nil {
  		if err := m.deps.BeforePrompt(ctx, handle); err != nil {
  			return PromptResponse{}, err
-@@ -423,6 +469,14 @@ func (m *appServerManager) Prompt(ctx context.Context, handle SessionHandle, req
+@@ -422,6 +468,14 @@ func (m *appServerManager) Prompt(ctx context.Context, handle SessionHandle, req
  			return PromptResponse{}, err
  		}
  	}
@@ -11640,7 +11599,7 @@ index ac034310..b76821cf 100644
  	live.diagnosticObserver.Bind(ctx)
  	defer live.diagnosticObserver.End(ctx)
  	diagnostics.From(ctx).Capture("runtime.configuration", map[string]any{"runtime": "codex", "runtime_id": runtimeID, "binary": live.spec.BinaryPath, "workspace": spec.WorkspaceDir, "stderr_path": spec.StderrPath, "profile": spec.Profile, "mcp_servers": live.spec.MCPServers, "mcp_revision": live.spec.MCPCatalogRevision, "execution_mode": live.spec.ExecutionMode, "extension_digests": live.session.ExtensionDigests, "runtime_version": live.serverInfo})
-@@ -788,6 +842,19 @@ func (m *appServerManager) removeConversationBindings(live *liveSession, logical
+@@ -789,6 +843,19 @@ func (m *appServerManager) removeConversationBindings(live *liveSession, logical
  	}
  	live.mu.Unlock()
  	for _, item := range removed {
@@ -11660,7 +11619,7 @@ index ac034310..b76821cf 100644
  		if m.deps.Permission != nil {
  			m.deps.Permission.CancelSession(live.spec.RuntimeID, item.sessionID)
  		}
-@@ -889,6 +956,13 @@ func (m *appServerManager) liveSession(runtimeID string) *liveSession {
+@@ -890,6 +957,13 @@ func (m *appServerManager) liveSession(runtimeID string) *liveSession {
  	if live == nil || live.appClient == nil {
  		return nil
  	}
@@ -11674,7 +11633,7 @@ index ac034310..b76821cf 100644
  	live.mu.Lock()
  	defer live.mu.Unlock()
  	if live.session == nil {
-@@ -921,7 +995,9 @@ func (m *appServerManager) initializeHandshake(ctx context.Context, live *liveSe
+@@ -922,7 +996,9 @@ func (m *appServerManager) initializeHandshake(ctx context.Context, live *liveSe
  	if err != nil {
  		return fmt.Errorf("codex app-server initialize handshake: %w", err)
  	}
@@ -11684,7 +11643,7 @@ index ac034310..b76821cf 100644
  	if err := live.appClient.notify("initialized"); err != nil {
  		return err
  	}
-@@ -930,6 +1006,13 @@ func (m *appServerManager) initializeHandshake(ctx context.Context, live *liveSe
+@@ -931,6 +1007,13 @@ func (m *appServerManager) initializeHandshake(ctx context.Context, live *liveSe
  }
  
  func (m *appServerManager) startOrResumeThread(ctx context.Context, live *liveSession, threadID string, empty, publishFiles bool) (string, error) {
@@ -11698,7 +11657,7 @@ index ac034310..b76821cf 100644
  	threadID = strings.TrimSpace(threadID)
  	if threadID != "" && !empty {
  		resumed, err := m.resumeThread(ctx, live, threadID)
-@@ -975,11 +1058,25 @@ func (m *appServerManager) startThread(ctx context.Context, live *liveSession, p
+@@ -976,11 +1059,25 @@ func (m *appServerManager) startThread(ctx context.Context, live *liveSession, p
  	if err != nil {
  		return "", err
  	}
@@ -11725,7 +11684,7 @@ index ac034310..b76821cf 100644
  	// Resume applies the current profile, so read the persisted selection while
  	// the thread is still unloaded. A thread with no saved turns may be unreadable.
  	previous, havePrevious := live.persistedThreadModel(ctx, threadID)
-@@ -991,6 +1088,11 @@ func (m *appServerManager) resumeThread(ctx context.Context, live *liveSession,
+@@ -992,6 +1089,11 @@ func (m *appServerManager) resumeThread(ctx context.Context, live *liveSession,
  	if err != nil {
  		return "", err
  	}
@@ -11737,7 +11696,7 @@ index ac034310..b76821cf 100644
  	if havePrevious && resumed == threadID {
  		live.mu.Lock()
  		live.rememberThreadModel(threadID, previous)
-@@ -1783,30 +1885,6 @@ func appServerThreadIDFromResult(raw json.RawMessage) (string, error) {
+@@ -1788,30 +1890,6 @@ func appServerThreadIDFromResult(raw json.RawMessage) (string, error) {
  	return "", fmt.Errorf("thread result missing thread id")
  }
  
@@ -11768,7 +11727,7 @@ index ac034310..b76821cf 100644
  func appServerPromptInput(req PromptRequest) ([]map[string]any, error) {
  	if len(req.Prompt) == 0 {
  		return nil, fmt.Errorf("prompt input is required")
-@@ -2570,7 +2648,12 @@ func (m *appServerManager) waitAppServerTurn(ctx context.Context, live *liveSess
+@@ -2579,7 +2657,12 @@ func (m *appServerManager) waitAppServerTurn(ctx context.Context, live *liveSess
  			if err := ctx.Err(); err != nil {
  				return PromptResponse{StopReason: StopReasonInterrupted}, err
  			}
@@ -11782,7 +11741,7 @@ index ac034310..b76821cf 100644
  		}
  	}
  }
-@@ -2759,6 +2842,7 @@ func (m *appServerManager) readAppServerStdout(runtimeID string, live *liveSessi
+@@ -2768,6 +2851,7 @@ func (m *appServerManager) readAppServerStdout(runtimeID string, live *liveSessi
  			case <-time.After(appServerStdoutExitGracePeriod):
  			}
  		}
@@ -11790,7 +11749,7 @@ index ac034310..b76821cf 100644
  		live.appClient.closeAllPending(fmt.Errorf("codex app-server stdout closed: %w", err))
  		if !errors.Is(err, io.EOF) {
  			live.diagnosticObserver.Observe("stdout_decode_failed", err, nil)
-@@ -2783,6 +2867,10 @@ func (m *appServerManager) waitAppServerSession(runtimeID string, live *liveSess
+@@ -2792,6 +2876,10 @@ func (m *appServerManager) waitAppServerSession(runtimeID string, live *liveSess
  		m.readAppServerStdout(runtimeID, live, reader, exited)
  	}()
  	err := live.cmd.Wait()
@@ -11801,15 +11760,15 @@ index ac034310..b76821cf 100644
  	close(exited)
  	reader.drain()
  	cleanupErr := stopProcessTree(live.cmd.Process.Pid)
-@@ -2792,6 +2880,7 @@ func (m *appServerManager) waitAppServerSession(runtimeID string, live *liveSess
+@@ -2805,6 +2893,7 @@ func (m *appServerManager) waitAppServerSession(runtimeID string, live *liveSess
+ 		live.releaseRouteLocked(thread)
  	}
- 	live.mu.Lock()
  	live.stopErr = cleanupErr
 +	version := codexServerVersion(live.serverInfo)
  	live.mu.Unlock()
  	live.telemetry.close()
  	exitCode := 0
-@@ -2802,15 +2891,17 @@ func (m *appServerManager) waitAppServerSession(runtimeID string, live *liveSess
+@@ -2815,15 +2904,17 @@ func (m *appServerManager) waitAppServerSession(runtimeID string, live *liveSess
  			exitCode = exitErr.ExitCode()
  		}
  	}
@@ -12498,7 +12457,7 @@ index 16403805..87205c8d 100644
  	filepath.Join(homeDirName, "memories_*.sqlite*"),
  	filepath.Join(homeDirName, "sessions"),
 diff --git a/internal/runtime/codex/runtime.go b/internal/runtime/codex/runtime.go
-index 27563313..29459970 100644
+index 5255a385..52fa60e7 100644
 --- a/internal/runtime/codex/runtime.go
 +++ b/internal/runtime/codex/runtime.go
 @@ -104,6 +104,7 @@ type SessionHandle struct {
@@ -12519,7 +12478,7 @@ index 27563313..29459970 100644
  	ModelCatalog          func(agentID string) []codexmodel.Profile
  	DisableNativeMemory   bool
  	ResolveRoomProfile    func(string, string, taskconfig.Config) (agentruntime.Profile, error)
-@@ -253,6 +257,9 @@ var (
+@@ -255,6 +259,9 @@ var (
  )
  
  func New(deps Dependencies) *Runtime {
@@ -12529,7 +12488,7 @@ index 27563313..29459970 100644
  	return &Runtime{deps: deps}
  }
  
-@@ -819,6 +826,9 @@ func (r *Runtime) sessionManager() Manager {
+@@ -888,6 +895,9 @@ func (r *Runtime) sessionManager() Manager {
  			return writeJSONFile(r.writePrivateFile, filepath.Join(dir, sessionFileName), meta)
  		},
  	})
@@ -12539,7 +12498,7 @@ index 27563313..29459970 100644
  	manager.deps.HydrateSession = func(ctx context.Context, handle SessionHandle) (*Session, error) {
  		return r.hydratePersistedSession(ctx, manager, handle)
  	}
-@@ -2272,6 +2282,12 @@ type sessionMetadata struct {
+@@ -2349,6 +2359,12 @@ type sessionMetadata struct {
  }
  
  func sessionToRuntimeMetadata(session *Session) runtimeMetadata {
@@ -12552,7 +12511,7 @@ index 27563313..29459970 100644
  	return normalizeRuntimeMetadata(runtimeMetadata{
  		PreserveSkills: session.PreserveSkills,
  		RuntimeID:      session.RuntimeID,
-@@ -2279,7 +2295,7 @@ func sessionToRuntimeMetadata(session *Session) runtimeMetadata {
+@@ -2356,7 +2372,7 @@ func sessionToRuntimeMetadata(session *Session) runtimeMetadata {
  		AgentName:      session.AgentName,
  		BinaryPath:     session.BinaryPath,
  		SessionID:      session.SessionID,
@@ -12656,7 +12615,7 @@ index 6de3e142..2da7eaf4 100644
  		if !strings.Contains(config, want) {
  			t.Fatalf("cross-platform sandbox config missing %q:\n%s", want, config)
 diff --git a/internal/runtime/codex/session_manager.go b/internal/runtime/codex/session_manager.go
-index 2c7c4b49..53f34dc6 100644
+index 4ab4e634..4a23bb6d 100644
 --- a/internal/runtime/codex/session_manager.go
 +++ b/internal/runtime/codex/session_manager.go
 @@ -1,6 +1,7 @@
@@ -12694,7 +12653,7 @@ index 2c7c4b49..53f34dc6 100644
  	mcpReloadMu            sync.Mutex
  	nodeREPLThreadPolicies map[nodeREPLThreadPolicy]struct{}
  	mcpCatalogRevision     uint64
-@@ -98,6 +109,12 @@ func buildSessionEnv(spec SessionSpec) []string {
+@@ -100,6 +111,12 @@ func buildSessionEnv(spec SessionSpec) []string {
  	spec.Profile = spec.Profile.Normalized()
  	envMap := make(map[string]string)
  	if spec.ExecutionMode == ExecutionModeReadOnly {
@@ -12707,7 +12666,7 @@ index 2c7c4b49..53f34dc6 100644
  		for _, key := range []string{"LANG", "LC_ALL", "PATH", "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR"} {
  			if value := os.Getenv(key); value != "" {
  				envMap[key] = value
-@@ -175,26 +192,6 @@ func isReservedSessionEnvKey(key string) bool {
+@@ -177,26 +194,6 @@ func isReservedSessionEnvKey(key string) bool {
  	}
  }
  
@@ -16933,7 +16892,7 @@ index df5d90a4..fe3aafa9 100644
      setUploadFailed(false);
    }
 diff --git a/web/packages/app/src/shared/i18n/messages.ts b/web/packages/app/src/shared/i18n/messages.ts
-index 6a501a55..cfb98754 100644
+index cf2f4453..603a5adf 100644
 --- a/web/packages/app/src/shared/i18n/messages.ts
 +++ b/web/packages/app/src/shared/i18n/messages.ts
 @@ -1265,6 +1265,9 @@ export const messages = {

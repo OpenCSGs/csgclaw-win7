@@ -1,7 +1,7 @@
 {
   "csgclaw": {
     "repository": "https://github.com/OpenCSGs/csgclaw.git",
-    "commit": "b66a2ec704dd797873b4270bb553dca668ac4e69"
+    "commit": "9c6109fbd852b3873ff828abac1d78124dfec4fa"
   },
   "codex": {
     "repository": "https://github.com/openai/codex.git",
@@ -23,21 +23,21 @@
     "win7-tls.patch": "9a52c642ff440bfae5ef62602e9071e90accff7c8893ff796430d71137af3a62",
     "feishu-tls.patch": "421e72fb6e4d466f4fc364d13707b5f0689d6d759fafe554a2e8ab9d1f1fd378",
     "browser-startup-win7.patch": "74b4298720195649ba193f4ef6036526e0e68e0b192b4d98d05787f86f96cc82",
-    "reliability.patch": "892a8d8c3dd365ab20fe90560a191eb097f6b0eac1e632225a87a4b71c4347cd",
+    "reliability.patch": "a1de42f7086452d84921e70c9ecdef59d2e5ce81e020bc489f214e2b2363cec9",
     "shared-job-test.patch": "5c6e8cb069d3eac7835529bf3c89ca64becb5939dd26b205a1786b3675615314"
   },
   "runtime": {
     "codex.exe": {
-      "bytes": 456195584,
-      "sha256": "43a55c44109f2066200469e391b202ad674df9fe51fa80224a4852867920187c"
+      "bytes": 392815104,
+      "sha256": "c57145ea6c254bd1c7edc609bd76fd1f1e4f8f820b916065f89e6fafb960c22e"
     },
     "winpty.dll": {
       "bytes": 259584,
-      "sha256": "082927e03d9da5e5d5eb52e6246f16371e37a821e8a1187afba960710df3cdd7"
+      "sha256": "6c94ce0d5ba1cb9255007abe7d9fc18cef83723a1dce7220f6b0940744a2c2b7"
     },
     "winpty-agent.exe": {
-      "bytes": 333824,
-      "sha256": "8fdd29b9c1374a496f93bb19b02a5be4559420b0d815d6789c13ba9d184980e2"
+      "bytes": 334336,
+      "sha256": "d1a7e009773d033cb75d7fd58387d640d3342f8c08f40aa5b00711fb455ec54f"
     },
     "LICENSE.winpty": {
       "bytes": 1085,
