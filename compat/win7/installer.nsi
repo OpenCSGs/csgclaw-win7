@@ -10,6 +10,8 @@ ManifestSupportedOS all
 !include MUI2.nsh
 !include LogicLib.nsh
 !include WinVer.nsh
+!include nsDialogs.nsh
+!include FileFunc.nsh
 !include x64.nsh
 !include "${GENERATED}/check-running.nsh"
 
@@ -31,6 +33,8 @@ Var ConfirmedDirectory
 Var CurrentBuild
 Var TransactionStarted
 Var PreviousDisplayVersion
+Var PreviousPolicy
+Var KeepBox
 
 Name "${PRODUCT_NAME}"
 OutFile "${SETUP_OUTPUT}"
@@ -48,6 +52,7 @@ VIAddVersionKey LegalCopyright "OpenCSG contributors"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE CheckInstallDirectory
 !insertmacro MUI_PAGE_DIRECTORY
+Page custom PreviousPage PreviousLeave
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\CSGClaw.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "启动 CSGClaw Win7"
@@ -87,6 +92,12 @@ Function .onInit
     MessageBox MB_ICONSTOP "另一个 CSGClaw 安装器正在运行，请等待它完成。" /SD IDOK
     SetErrorLevel 2
     Quit
+  ${EndIf}
+  StrCpy $PreviousPolicy "keep"
+  ${GetParameters} $0
+  ${GetOptions} $0 "/KEEP_PREVIOUS=" $1
+  ${If} $1 == "0"
+    StrCpy $PreviousPolicy "discard"
   ${EndIf}
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
@@ -178,6 +189,39 @@ confirmed:
   ${EndIf}
 FunctionEnd
 
+Function PreviousPage
+  IfFileExists "$INSTDIR\CSGClaw.exe" 0 skip
+  nsExec::ExecToStack '"$PLUGINSDIR\upgrade.exe" estimate "$INSTDIR"'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    Abort
+  ${EndIf}
+  !insertmacro MUI_HEADER_TEXT "保留上一版本" "升级后可在设置的版本信息中清理旧程序。"
+  nsDialogs::Create 1018
+  Pop $0
+  ${NSD_CreateCheckbox} 0 8u 100% 16u "保留上一版本（约 $1）"
+  Pop $KeepBox
+  ${If} $PreviousPolicy == "keep"
+    ${NSD_Check} $KeepBox
+  ${EndIf}
+  ${NSD_CreateLabel} 0 36u 100% 70u "旧程序可用于排查问题，保留至手动清理或下次安装。取消勾选后，新版本成功启动时会删除旧程序。$\r$\n$\r$\n此选项不影响个人配置、聊天记录或工作区。"
+  Pop $0
+  nsDialogs::Show
+  Return
+skip:
+  Abort
+FunctionEnd
+
+Function PreviousLeave
+  ${NSD_GetState} $KeepBox $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $PreviousPolicy "keep"
+  ${Else}
+    StrCpy $PreviousPolicy "discard"
+  ${EndIf}
+FunctionEnd
+
 Section "CSGClaw Win7"
   Call CheckInstallDirectory
   SetShellVarContext current
@@ -227,6 +271,7 @@ Section "CSGClaw Win7"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" ${INSTALLED_KB}
+  SetOutPath "$INSTDIR"
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
   CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk" "$INSTDIR\CSGClaw.exe" "" "$INSTDIR\resources\csgclaw.ico"
   CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}\卸载 ${PRODUCT_NAME}.lnk" "$INSTDIR\Uninstall.exe"
@@ -235,7 +280,7 @@ Section "CSGClaw Win7"
     SetErrorLevel 2
     Abort
   ${EndIf}
-  nsExec::ExecToStack '"$PLUGINSDIR\upgrade.exe" finish "$INSTDIR"'
+  nsExec::ExecToStack '"$PLUGINSDIR\upgrade.exe" finish "$INSTDIR" "$PreviousPolicy"'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -291,6 +336,17 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=upgrade.exe "${UPGRADE_HELPER}"
+  nsExec::ExecToStack '"$PLUGINSDIR\upgrade.exe" clear "$INSTDIR"'
+  Pop $0
+  Pop $1
+  ${If} $0 != 0
+    MessageBox MB_ICONSTOP "清理旧程序失败。请关闭应用并重试。$\r$\n$1" /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
   ; Remove only files owned by this installer, never profiles or arbitrary trees.
   !include "${GENERATED}/uninstall-files.nsh"
   ReadRegStr $0 HKCU "${PRODUCT_KEY}" "InstallDir"

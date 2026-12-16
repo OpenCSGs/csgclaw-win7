@@ -127,6 +127,7 @@ def main():
     replace(browser, 'contents.navigationHistory.getActiveIndex() + 1 <\n        contents.navigationHistory.length()', 'contents.canGoForward()')
     web = SOURCE / 'web/packages/app'
     configure_emoji_fonts(web)
+    shutil.copy2(COMPAT / 'web/PreviousVersion.tsx', web / 'src/pages/SettingsPage/sections/PreviousVersion.tsx')
     package = json.loads((web / 'package.json').read_text())
     package['devDependencies'].pop('@tailwindcss/vite')
     package['devDependencies'].update(tailwindcss='3.4.17', postcss='8.5.6', autoprefixer='10.4.21')

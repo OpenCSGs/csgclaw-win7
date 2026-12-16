@@ -147,7 +147,7 @@ def main():
     compiler = subprocess.check_output([args.makensis, '-VERSION'], text=True).strip()
     if compiler != 'v' + lock['installer']['version']:
         parser.error('Use the pinned NSIS compiler: ' + lock['installer']['version'])
-    sources = ['build-installer.py', 'installer.nsi', 'USER.zh.md', 'sources.lock.json', 'installer/main.go', 'installer/go.mod']
+    sources = ['build-installer.py', 'installer.nsi', 'USER.zh.md', 'sources.lock.json', 'installer/main.go', 'installer/previous.go', 'installer/go.mod']
     installer = {
         'compiler': compiler,
         'source_commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
@@ -156,7 +156,8 @@ def main():
         'build_id': version,
         'helper_sha256': digest(helper),
     }
-    # Override only the usage guide; application binaries retain their verified hashes.
+    files['resources/win7-upgrade.exe'] = helper
+    manifest['files']['resources/win7-upgrade.exe'] = installer['helper_sha256']
     files['使用说明.zh.md'] = COMPAT / 'USER.zh.md'
     manifest['files']['使用说明.zh.md'] = digest(COMPAT / 'USER.zh.md')
     manifest['installer'] = installer

@@ -1,0 +1,123 @@
+--- a/desktop/src/preload/index.ts
++++ b/desktop/src/preload/index.ts
+@@ -23,6 +23,7 @@
+   browserState: "csgclaw:desktop:browser-state",
+   checkForUpdates: "csgclaw:desktop:check-for-updates",
+   getRuntimeInfo: "csgclaw:desktop:get-runtime-info",
++  previousVersion: "csgclaw:desktop:previous-version",
+   installDownloadedUpdate: "csgclaw:desktop:install-downloaded-update",
+   openOAuth: "csgclaw:desktop:open-oauth",
+   restoreFocusAfterDialog: "csgclaw:desktop:restore-focus-after-dialog",
+@@ -64,6 +65,8 @@
+   restoreFocusAfterDialog: () =>
+     ipcRenderer.invoke(DesktopIPC.restoreFocusAfterDialog),
+   checkForUpdates: () => ipcRenderer.invoke(DesktopIPC.checkForUpdates),
++  previousVersion: (action: "previous" | "clear") =>
++    ipcRenderer.invoke(DesktopIPC.previousVersion, action),
+   installDownloadedUpdate: () =>
+     ipcRenderer.invoke(DesktopIPC.installDownloadedUpdate),
+   restartSidecar: () => ipcRenderer.invoke(DesktopIPC.restartSidecar),
+--- a/desktop/src/shared/desktopBridge.types.ts
++++ b/desktop/src/shared/desktopBridge.types.ts
+@@ -13,6 +13,7 @@
+   browserState: "csgclaw:desktop:browser-state",
+   checkForUpdates: "csgclaw:desktop:check-for-updates",
+   getRuntimeInfo: "csgclaw:desktop:get-runtime-info",
++  previousVersion: "csgclaw:desktop:previous-version",
+   installDownloadedUpdate: "csgclaw:desktop:install-downloaded-update",
+   openOAuth: "csgclaw:desktop:open-oauth",
+   restoreFocusAfterDialog: "csgclaw:desktop:restore-focus-after-dialog",
+@@ -88,6 +89,7 @@
+   openOAuth(input: DesktopOAuthInput): Promise<{ opened: boolean }>;
+   restoreFocusAfterDialog(): Promise<void>;
+   checkForUpdates(): Promise<DesktopUpdateStatus>;
++  previousVersion?(action: "previous" | "clear"): Promise<{ build: string; bytes: number } | null>;
+   installDownloadedUpdate(): Promise<void>;
+   restartSidecar(): Promise<void>;
+   notifyRendererReady(): Promise<void>;
+--- a/web/packages/app/src/shared/platform/desktopBridge.ts
++++ b/web/packages/app/src/shared/platform/desktopBridge.ts
+@@ -52,6 +52,7 @@
+   // Optional so newer Web UIs remain compatible with older desktop shells.
+   restoreFocusAfterDialog?(): Promise<void>;
+   checkForUpdates(): Promise<DesktopUpdateStatus>;
++  previousVersion?(action: "previous" | "clear"): Promise<{ build: string; bytes: number } | null>;
+   installDownloadedUpdate(): Promise<void>;
+   restartSidecar(): Promise<void>;
+   notifyRendererReady?(): Promise<void>;
+--- a/desktop/src/main/ipcHandlers.ts
++++ b/desktop/src/main/ipcHandlers.ts
+@@ -90,6 +90,13 @@
+     await updater.checkForUpdates();
+     return updater.currentStatus();
+   });
++  ipcMain.handle(DesktopIPC.previousVersion, (event, action: unknown) => {
++    assertSender(event);
++    if (action !== "previous" && action !== "clear") {
++      throw new Error("Invalid previous version action.");
++    }
++    return updater.previousVersion(action);
++  });
+   ipcMain.handle(DesktopIPC.installDownloadedUpdate, async (event) => {
+     assertSender(event);
+     await updater.installDownloadedUpdate();
+@@ -134,6 +141,7 @@
+     ipcMain.removeHandler(DesktopIPC.openOAuth);
+     ipcMain.removeHandler(DesktopIPC.restoreFocusAfterDialog);
+     ipcMain.removeHandler(DesktopIPC.checkForUpdates);
++    ipcMain.removeHandler(DesktopIPC.previousVersion);
+     ipcMain.removeHandler(DesktopIPC.installDownloadedUpdate);
+     ipcMain.removeHandler(DesktopIPC.restartSidecar);
+     ipcMain.removeHandler(DesktopIPC.notifyRendererReady);
+--- a/desktop/src/main/appLifecycle.ts
++++ b/desktop/src/main/appLifecycle.ts
+@@ -111,6 +111,9 @@
+           this.rendererReady = true;
+           logDesktopInfo("renderer-ready");
+           this.supervisor?.notifyRendererReady();
++          void this.updater?.previousVersion("ready").catch((error) =>
++            logDesktopError("win7-previous-version-cleanup-failed", error),
++          );
+         }
+       },
+     );
+--- a/web/packages/app/src/pages/SettingsPage/sections/VersionSection.tsx
++++ b/web/packages/app/src/pages/SettingsPage/sections/VersionSection.tsx
+@@ -1,4 +1,5 @@
+ import { useEffect, useRef, useState } from "react";
++import { PreviousVersion } from "./PreviousVersion";
+ import { Button } from "@/components/ui";
+ import { useWorkspaceControllerContext } from "@/hooks/workspace";
+ import {
+@@ -146,6 +147,7 @@
+             </div>
+           ) : null}
+         </div>
++        <PreviousVersion t={t} />
+       </SettingsRow>
+ 
+       <SwitchVersionDialog
+--- a/web/packages/app/src/shared/i18n/messages.ts
++++ b/web/packages/app/src/shared/i18n/messages.ts
+@@ -1806,6 +1806,10 @@
+     turnNotificationRoomBody: "房间：{room}",
+     turnNotificationDefaultBody: "智能体轮次已结束。",
+     settingsVersionDescription: "查看当前应用版本及更新状态。",
++    previousBuild: "上一版本 {build}（{size}）",
++    clearPreviousBuild: "清理旧版本",
++    confirmClearPreviousBuild: "删除旧程序备份？当前版本、配置、聊天记录和工作区将保留。",
++    previousBuildError: "无法管理旧版本，请关闭其他安装程序后重试。",
+     settingsParametersDescription: "配置模型参数、工具权限及运行行为。",
+     settingsCurrentVersion: "当前版本",
+     settingsEditParameters: "编辑参数",
+@@ -6312,6 +6316,10 @@
+     turnNotificationRoomBody: "Room: {room}",
+     turnNotificationDefaultBody: "The agent turn has finished.",
+     settingsVersionDescription: "View the current app version and update status.",
++    previousBuild: "Previous version {build} ({size})",
++    clearPreviousBuild: "Remove old version",
++    confirmClearPreviousBuild: "Remove the old app backup? The current app, settings, chats and workspace will stay.",
++    previousBuildError: "Cannot manage the old version. Close other installers and try again.",
+     settingsParametersDescription: "Configure model settings, tool permissions, and runtime behavior.",
+     settingsCurrentVersion: "Current version",
+     settingsEditParameters: "Edit parameters",

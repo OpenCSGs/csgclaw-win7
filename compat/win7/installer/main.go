@@ -189,6 +189,9 @@ func recoverFiles(target string) error {
 	}
 	var complete bool
 	if err := readJSON(filepath.Join(work, "complete.json"), &complete); err == nil && complete {
+		if _, err := os.Lstat(filepath.Join(work, "previous.json")); !os.IsNotExist(err) {
+			return err
+		}
 		return os.RemoveAll(work)
 	}
 	var j journal
@@ -235,6 +238,10 @@ func recoverFiles(target string) error {
 
 func prepare(target string) error {
 	if err := recoverFiles(target); err != nil {
+		return err
+	}
+	// Only starting the next transaction retires the retained version.
+	if err := managePrevious(target, "clear"); err != nil {
 		return err
 	}
 	if _, err := os.Stat(filepath.Join(target, "CSGClaw.exe")); err == nil {
@@ -400,14 +407,23 @@ func commit(target string, hook func(int) error) (result error) {
 	return nil
 }
 
-func finish(target string) error {
+func finish(target, policy string) error {
 	if err := validateWork(target); err != nil {
 		return err
 	}
 	work := workspace(target)
+	if policy != "keep" && policy != "discard" {
+		return errors.New("invalid previous version policy")
+	}
+	if err := recordPrevious(target, policy); err != nil {
+		return err
+	}
 	// A separate durable marker keeps journal.json immutable and crash-readable.
 	if err := writeJSON(filepath.Join(work, "complete.json"), true); err != nil {
 		return err
+	}
+	if _, err := os.Lstat(filepath.Join(work, "previous.json")); !os.IsNotExist(err) {
+		return nil
 	}
 	if err := os.RemoveAll(work); err != nil {
 		// The new application and metadata are committed. A later prepare retries cleanup.
@@ -432,7 +448,14 @@ func run(args []string) error {
 	case "recover":
 		return recoverFiles(target)
 	case "finish":
-		return finish(target)
+		if len(args) != 3 {
+			return errors.New("missing previous version policy")
+		}
+		return finish(target, args[2])
+	case "estimate":
+		return estimate(target)
+	case "previous", "ready", "clear":
+		return managePrevious(target, args[0])
 	case "inspect":
 		if _, err := os.Stat(filepath.Join(target, "CSGClaw.exe")); os.IsNotExist(err) {
 			fmt.Println("尚未安装")

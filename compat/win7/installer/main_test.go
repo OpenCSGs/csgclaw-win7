@@ -73,13 +73,16 @@ func TestUpgradeRetainsDataAndRemovesObsoleteFiles(t *testing.T) {
 	if err := commit(target, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := finish(target); err != nil {
+	if err := finish(target, "discard"); err != nil {
 		t.Fatal(err)
 	}
 	content(t, target, "CSGClaw.exe", "new app")
 	content(t, target, "user-notes.txt", "my notes")
 	if _, err := os.Stat(filepath.Join(target, "old.dll")); !os.IsNotExist(err) {
 		t.Fatal("obsolete file survived", err)
+	}
+	if err := managePrevious(target, "ready"); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := os.Stat(workspace(target)); !os.IsNotExist(err) {
 		t.Fatal("transaction directory survived", err)
@@ -211,4 +214,86 @@ func TestForeignInstallAndTransactionAreRejected(t *testing.T) {
 		t.Fatal("foreign workspace accepted")
 	}
 	content(t, target, "CSGClaw.exe", "portable")
+}
+
+func TestRetentionWaitsForReadyAndAllowsManualRemoval(t *testing.T) {
+	for _, policy := range []string{"keep", "discard"} {
+		t.Run(policy, func(t *testing.T) {
+			target := setupUpgrade(t)
+			if err := commit(target, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := finish(target, policy); err != nil {
+				t.Fatal(err)
+			}
+			// A cancelled installer must not discard a pending or retained backup.
+			if err := recoverFiles(target); err != nil {
+				t.Fatal(err)
+			}
+			backup := filepath.Join(workspace(target), "backup")
+			content(t, backup, "CSGClaw.exe", "old app")
+			saved, err := previous(target)
+			if err != nil || saved == nil || saved.Build != "old" || saved.Installed != "new" || saved.Keep != (policy == "keep") || saved.Bytes != int64(len("old appobsoleteold renderer")) {
+				t.Fatalf("inventory: %+v %v", saved, err)
+			}
+			if err := managePrevious(target, "ready"); err != nil {
+				t.Fatal(err)
+			}
+			if policy == "keep" {
+				content(t, backup, "CSGClaw.exe", "old app")
+				if err := managePrevious(target, "clear"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := os.Stat(workspace(target)); !os.IsNotExist(err) {
+				t.Fatal("retired backup still present")
+			}
+			if err := managePrevious(target, "ready"); err != nil {
+				t.Fatal(err)
+			}
+			content(t, target, "CSGClaw.exe", "new app")
+			content(t, target, "user-notes.txt", "my notes")
+		})
+	}
+}
+
+func TestCleanupNeverConsumesUnfinishedRollback(t *testing.T) {
+	target := setupUpgrade(t)
+	if err := commit(target, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordPrevious(target, "discard"); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"ready", "clear"} {
+		if err := managePrevious(target, action); err != nil {
+			t.Fatal(err)
+		}
+		content(t, filepath.Join(workspace(target), "backup"), "CSGClaw.exe", "old app")
+	}
+	if err := recoverFiles(target); err != nil {
+		t.Fatal(err)
+	}
+	content(t, target, "CSGClaw.exe", "old app")
+}
+
+func TestNextUpgradeRetiresOnlyThePreviousCompletedBackup(t *testing.T) {
+	target := setupUpgrade(t)
+	if err := commit(target, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := finish(target, "keep"); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepare(target); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(workspace(target), "backup")); !os.IsNotExist(err) {
+		t.Fatal("previous backup survived new transaction")
+	}
+	if err := recoverFiles(target); err != nil {
+		t.Fatal(err)
+	}
+	content(t, target, "CSGClaw.exe", "new app")
+	content(t, target, "user-notes.txt", "my notes")
 }
