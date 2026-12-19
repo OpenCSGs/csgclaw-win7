@@ -544,7 +544,7 @@ index bc704368..eb0a5c45 100644
        this.mainWindow.destroy();
      }
 diff --git a/docs/tech/build.md b/docs/tech/build.md
-index 7cea25c2..4ba9de2e 100644
+index 7cea25c2..5f01ae92 100644
 --- a/docs/tech/build.md
 +++ b/docs/tech/build.md
 @@ -4,7 +4,7 @@ This document describes the repository build, test, and release commands.
@@ -552,7 +552,7 @@ index 7cea25c2..4ba9de2e 100644
  ## Bundled Codex version
  
 -The bundled Codex CLI is pinned to `0.167.1` in `scripts/codex-cli-version.txt`.
-+The bundled Codex CLI is pinned to `0.177.4` in `scripts/codex-cli-version.txt`.
++The bundled Codex CLI is pinned to `0.179.0` in `scripts/codex-cli-version.txt`.
  Shell, PowerShell, Docker, and release builds download the same version from `/codex-cli/v<version>/<filename>` and verify `scripts/codex-cli-checksums.txt` before installing the runtime.
  `CODEX_CLI_DOWNLOAD_BASE_URL` overrides the mirror root (default `https://csgclaw.opencsg.com/codex-cli`), not the version or checksum.
  To upgrade, upload all six official platform packages into the mirror's `v<version>/` directory, verify their SHA-256 digests against the upstream release, then update the version and checksums together in source control.
@@ -570,7 +570,7 @@ index 7cea25c2..4ba9de2e 100644
  ## Default build
  
 diff --git a/docs/tech/build.zh.md b/docs/tech/build.zh.md
-index 70be1bac..afcb471f 100644
+index 70be1bac..0bb649ab 100644
 --- a/docs/tech/build.zh.md
 +++ b/docs/tech/build.zh.md
 @@ -4,7 +4,7 @@
@@ -578,7 +578,7 @@ index 70be1bac..afcb471f 100644
  ## 内置 Codex 版本
  
 -CSGClaw 在 `scripts/codex-cli-version.txt` 中固定内置 Codex CLI 为 `0.167.1`。
-+CSGClaw 在 `scripts/codex-cli-version.txt` 中固定内置 Codex CLI 为 `0.177.4`。
++CSGClaw 在 `scripts/codex-cli-version.txt` 中固定内置 Codex CLI 为 `0.179.0`。
  Shell、PowerShell、Docker 和发布构建均从 `/codex-cli/v<version>/<filename>` 下载同一版本，并在替换可执行文件前校验 `scripts/codex-cli-checksums.txt`。
  `CODEX_CLI_DOWNLOAD_BASE_URL` 只覆盖镜像根地址，默认是 `https://csgclaw.opencsg.com/codex-cli`，不覆盖版本或校验值。
  升级时，先将六个平台的官方完整包上传至镜像的 `v<version>/` 目录，核对上游发布的 SHA-256，再同时更新仓库内的版本和校验文件。
@@ -15376,7 +15376,7 @@ index ef1eed63..8f30229e 100644
  		return fmt.Errorf("backup current bundle: %w", err)
  	}
 diff --git a/scripts/codex-cli-checksums.txt b/scripts/codex-cli-checksums.txt
-index acf7e957..6ae80ab5 100644
+index acf7e957..91c1107c 100644
 --- a/scripts/codex-cli-checksums.txt
 +++ b/scripts/codex-cli-checksums.txt
 @@ -1,6 +1,6 @@
@@ -15386,19 +15386,19 @@ index acf7e957..6ae80ab5 100644
 -a945df3df83e849dd7b74787e27f8a459c1946b0e3afe3dc8eef8a8d1845fd4f  codex-package_0.167.1_linux_amd64.tar.gz
 -ade991ce7fef5b4f4af884c154b9455d493cd0caf13789fc3ff9f842897b55d3  codex-package_0.167.1_darwin_amd64.tar.gz
 -ef3e1443a7795d596f1601a533d7225a1030488d60c965af1f0610ab95889031  codex-package_0.167.1_linux_arm64.tar.gz
-+3bde8796924a26ba7a424aca76c739634bad495517d605b712dbf0a1c565c32c  codex-package_0.177.4_darwin_arm64.tar.gz
-+2e2ab7331ff23b58c2cb3a16d9e8b63ffdafe67f206b81b8f82702b06551f18b  codex-package_0.177.4_darwin_amd64.tar.gz
-+67576390350bd029e3f7345a632eb777cde1ee2ac09c358a1fb0131b606410b0  codex-package_0.177.4_windows_arm64.tar.gz
-+16e5d6075f1df947e1df994eef322f18b5fadba095ea61ad60b70d4553c8526a  codex-package_0.177.4_windows_amd64.tar.gz
-+708fa553af00bb0ced3695b4d461517a27274aa95bb0d4431061e71f962c0f94  codex-package_0.177.4_linux_arm64.tar.gz
-+5723c51c71532ed4b14f842a1378b1662ec893164613f639aa61a6bdb13248e9  codex-package_0.177.4_linux_amd64.tar.gz
++f5ddaf7d46079c0129c96a7f338aaa45720dc01ff0c27354c211e7beeecc9333  codex-package_0.179.0_darwin_arm64.tar.gz
++5010d99ff76640592280ef1a9af4b784ea7dd035baddca03894bc32892c03f61  codex-package_0.179.0_darwin_amd64.tar.gz
++0e5247554fdec87255c6c3d660e9f73ed5ed2d5728480d93fc808a7c3778ce6c  codex-package_0.179.0_windows_arm64.tar.gz
++8de841b1c6a3615a95f573ea20825d8b1f7f3c545a8dc6ebc5c1e0fcb0c1cf16  codex-package_0.179.0_windows_amd64.tar.gz
++2e03124a73bd05e332fca1d82beccdcdc05890ec3629fba919aa4044bec7d179  codex-package_0.179.0_linux_arm64.tar.gz
++415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf  codex-package_0.179.0_linux_amd64.tar.gz
 diff --git a/scripts/codex-cli-version.txt b/scripts/codex-cli-version.txt
-index 88576a56..6068b31f 100644
+index 88576a56..b19668ac 100644
 --- a/scripts/codex-cli-version.txt
 +++ b/scripts/codex-cli-version.txt
 @@ -1 +1 @@
 -0.167.1
-+0.177.4
++0.179.0
 diff --git a/scripts/collect-desktop-diagnostics.ps1 b/scripts/collect-desktop-diagnostics.ps1
 index 918da7f8..d1c474c3 100644
 --- a/scripts/collect-desktop-diagnostics.ps1

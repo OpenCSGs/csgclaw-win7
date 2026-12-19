@@ -5,8 +5,8 @@
   },
   "codex": {
     "repository": "https://github.com/openai/codex.git",
-    "tag": "rust-v0.177.4",
-    "commit": "50c90d2e9294930c2a5ee77eb106498f1e2a096e",
+    "tag": "rust-v0.179.0",
+    "commit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
     "source_path": "compat/win7/codex"
   },
   "previous_port_commit": "edf39aba2e307766913e97ddcf1a0cbaa21463ed",
@@ -23,21 +23,21 @@
     "win7-tls.patch": "9a52c642ff440bfae5ef62602e9071e90accff7c8893ff796430d71137af3a62",
     "feishu-tls.patch": "421e72fb6e4d466f4fc364d13707b5f0689d6d759fafe554a2e8ab9d1f1fd378",
     "browser-startup-win7.patch": "74b4298720195649ba193f4ef6036526e0e68e0b192b4d98d05787f86f96cc82",
-    "reliability.patch": "a1de42f7086452d84921e70c9ecdef59d2e5ce81e020bc489f214e2b2363cec9",
+    "reliability.patch": "470553d3364a7ca719f73a7273d7b5d135a145f47bccad58c1cfec60632d28aa",
     "shared-job-test.patch": "5c6e8cb069d3eac7835529bf3c89ca64becb5939dd26b205a1786b3675615314"
   },
   "runtime": {
     "codex.exe": {
-      "bytes": 392815104,
-      "sha256": "c57145ea6c254bd1c7edc609bd76fd1f1e4f8f820b916065f89e6fafb960c22e"
+      "bytes": 407544832,
+      "sha256": "fa389ab9470f98e7a2774f5b80d95520c82caddbeba37c4d8ee3c9f948b648fd"
     },
     "winpty.dll": {
       "bytes": 259584,
-      "sha256": "6c94ce0d5ba1cb9255007abe7d9fc18cef83723a1dce7220f6b0940744a2c2b7"
+      "sha256": "fa80db3d339c123c16ce8fec1dd55997dd3b7a0304c555b2c16fa6dfcad9ad4c"
     },
     "winpty-agent.exe": {
       "bytes": 334336,
-      "sha256": "d1a7e009773d033cb75d7fd58387d640d3342f8c08f40aa5b00711fb455ec54f"
+      "sha256": "9b8820505674b01da5659c7af94c9be50c51f2d468acb912bbcb0d55b0c4c078"
     },
     "LICENSE.winpty": {
       "bytes": 1085,

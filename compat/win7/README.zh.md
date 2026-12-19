@@ -40,7 +40,7 @@ macOS 可通过 `brew install makensis` 安装 NSIS。
 服务与 CLI 使用 XTLS/go-win7 `patched-1.27.2` 工具链，不降级业务依赖。
 飞书 CLI `1.0.97` 也使用同一工具链从校验值固定的官方源码构建，并与固定版本的配套技能一起预装。
 连接器优先导入安装目录中的已校验包，首次连接不再依赖 GitHub 下载或普通 Windows CLI 的系统要求。
-桌面运行时固定为 Electron 22.3.27，Codex 的适配源码完整保存在 `compat/win7/codex`，上游基线为 `rust-v0.177.4`，安装包使用 Cargo 的 `release` 构建。
+桌面运行时固定为 Electron 22.3.27，Codex 的适配源码完整保存在 `compat/win7/codex`，上游基线为 `rust-v0.179.0`，安装包使用 Cargo 的 `release` 构建。
 具体来源、补丁和运行时校验值见 `sources.lock.json`。
 DSH 初始化最多等待两分钟，以容纳较慢的首次配置加载，并继续遵守调用方的取消和更早的截止时间。
 

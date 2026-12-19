@@ -116,3 +116,71 @@ BOOL WINAPI DeriveCapabilitySidsFromName(LPCWSTR name, PSID **groups, DWORD *ng,
 }
 api_set_fn __imp_IsApiSetImplemented = IsApiSetImplemented;
 derive_sids_fn __imp_DeriveCapabilitySidsFromName = DeriveCapabilitySidsFromName;
+
+/* The voice and sleep clients link APIs introduced after Windows 7. Keep
+ * classic COM available and let callers handle unsupported optional features. */
+typedef HRESULT (WINAPI *marshaler_fn)(void *, void **);
+typedef BOOL (WINAPI *originate_fn)(HRESULT, UINT32, const WCHAR *);
+typedef HRESULT (WINAPI *activate_audio_fn)(const WCHAR *, const GUID *, const void *, void *, void **);
+typedef DWORD (WINAPI *register_power_fn)(DWORD, HANDLE, HANDLE *);
+typedef DWORD (WINAPI *unregister_power_fn)(HANDLE);
+
+static INIT_ONCE media_once = INIT_ONCE_STATIC_INIT;
+static marshaler_fn create_marshaler;
+static originate_fn originate_error;
+static activate_audio_fn activate_audio;
+static register_power_fn register_power;
+static unregister_power_fn unregister_power;
+
+static BOOL CALLBACK load_media_apis(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once; (void)parameter; (void)context;
+    HMODULE ole = LoadLibraryExW(L"ole32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE combase = LoadLibraryExW(L"combase.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE audio = LoadLibraryExW(L"mmdevapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE power = LoadLibraryExW(L"powrprof.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (ole) create_marshaler = (marshaler_fn)GetProcAddress(ole, "CoCreateFreeThreadedMarshaler");
+    if (combase) originate_error = (originate_fn)GetProcAddress(combase, "RoOriginateErrorW");
+    if (audio) activate_audio = (activate_audio_fn)GetProcAddress(audio, "ActivateAudioInterfaceAsync");
+    if (power) {
+        register_power = (register_power_fn)GetProcAddress(power, "PowerRegisterSuspendResumeNotification");
+        unregister_power = (unregister_power_fn)GetProcAddress(power, "PowerUnregisterSuspendResumeNotification");
+    }
+    return TRUE;
+}
+
+static HRESULT WINAPI compat_marshaler(void *outer, void **out) {
+    InitOnceExecuteOnce(&media_once, load_media_apis, NULL, NULL);
+    if (create_marshaler) return create_marshaler(outer, out);
+    if (out) *out = NULL;
+    return E_NOTIMPL;
+}
+
+static BOOL WINAPI compat_originate_error(HRESULT error, UINT32 limit, const WCHAR *message) {
+    InitOnceExecuteOnce(&media_once, load_media_apis, NULL, NULL);
+    return originate_error ? originate_error(error, limit, message) : FALSE;
+}
+
+static HRESULT WINAPI compat_activate_audio(const WCHAR *path, const GUID *iid, const void *params, void *handler, void **op) {
+    InitOnceExecuteOnce(&media_once, load_media_apis, NULL, NULL);
+    if (activate_audio) return activate_audio(path, iid, params, handler, op);
+    if (op) *op = NULL;
+    return E_NOTIMPL;
+}
+
+static DWORD WINAPI compat_register_power(DWORD flags, HANDLE recipient, HANDLE *out) {
+    InitOnceExecuteOnce(&media_once, load_media_apis, NULL, NULL);
+    if (register_power && unregister_power) return register_power(flags, recipient, out);
+    if (out) *out = NULL;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static DWORD WINAPI compat_unregister_power(HANDLE registration) {
+    InitOnceExecuteOnce(&media_once, load_media_apis, NULL, NULL);
+    return unregister_power ? unregister_power(registration) : ERROR_NOT_SUPPORTED;
+}
+
+marshaler_fn __imp_CoCreateFreeThreadedMarshaler = compat_marshaler;
+originate_fn __imp_RoOriginateErrorW = compat_originate_error;
+activate_audio_fn __imp_ActivateAudioInterfaceAsync = compat_activate_audio;
+register_power_fn __imp_PowerRegisterSuspendResumeNotification = compat_register_power;
+unregister_power_fn __imp_PowerUnregisterSuspendResumeNotification = compat_unregister_power;

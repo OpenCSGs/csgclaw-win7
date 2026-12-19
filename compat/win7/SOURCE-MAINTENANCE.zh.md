@@ -222,7 +222,7 @@ Win7 源码、补丁、测试、依赖锁定及构建实现全部位于 `compat/
 本轮基于 9c6109fb，通过 reliability.patch 纳入从 c482551d 到 28402b19 的八个开发提交，保持主仓库根目录不变。
 与上游已合入的任务闭环、身份隔离及 Auto 路由重叠处，保留问题等待标记、文件交付、显式结果优先级和重试时的模型选择。
 后续主仓库合入这批改动时，先比对差异，再删除已合入的补丁部分。
-共享 Codex 基于 rust-v0.177.4，构建工具链为 Rust 1.99.1 和专用 Win7 MSVC 目标。
+共享 Codex 基于 rust-v0.179.0，构建工具链为 Rust 1.99.1 和专用 Win7 MSVC 目标。
 使用 `WIN7_PROFILE=release sh compat/win7/build-macos.sh` 在 Codex 源码根目录编译，从 `x86_64-win7-windows-msvc/release` 取出 Codex 和配套 WinPTY 文件。
 仅将通过 Win7 原生验证的同一组文件与 Codex 的 LICENSE、NOTICE 打包上传，分别核对归档和解包后的校验值。
 单个 Agent 停止后按线程释放 Win7 后台 Job，宿主退出时仍由系统兜底回收。

@@ -105,7 +105,7 @@ Emoji 验收应让真实模型回复 `👋 😀 ✅ 🚀 🧑‍💻 🇨🇳`�
 还应通过 Chromium `CSS.getPlatformFontsForNode` 确认这些字符使用 bundled Noto Color Emoji，而普通中英文继续使用文本字体。
 刷新和重启 App 后须重新检查，不能把临时注入字体的结果算作安装包验收。
 
-## Codex 0.177.4 与共享进程
+## Codex 0.179.0 与共享进程
 
 在隔离的 Win7 SP1 x64 来宾中，使用新建的本地用户目录和独立测试目录。
 从应用构建使用的同一份兼容源码编译 internal/runtime/codex 的 Windows 测试程序。

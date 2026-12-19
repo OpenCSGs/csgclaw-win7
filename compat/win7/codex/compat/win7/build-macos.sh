@@ -42,3 +42,4 @@ WIN7_OUTPUT_PROFILE=$WIN7_PROFILE
 if [ "$WIN7_OUTPUT_PROFILE" = dev ]; then WIN7_OUTPUT_PROFILE=debug; fi
 WIN7_OUTPUT_DIR="$WIN7_TARGET_DIR/x86_64-win7-windows-msvc/$WIN7_OUTPUT_PROFILE"
 cp "$WIN7_BUILD_DIR/winpty/winpty.dll" "$WIN7_BUILD_DIR/winpty/winpty-agent.exe" "$WIN7_BUILD_DIR/winpty/LICENSE.winpty" "$WIN7_OUTPUT_DIR/"
+sh "$FORK_DIR/compat/win7/check-imports.sh" "$LLVM_DIR/bin/llvm-readobj" "$WIN7_OUTPUT_DIR/codex.exe"
