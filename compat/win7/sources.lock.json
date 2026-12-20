@@ -23,8 +23,10 @@
     "win7-tls.patch": "9a52c642ff440bfae5ef62602e9071e90accff7c8893ff796430d71137af3a62",
     "feishu-tls.patch": "421e72fb6e4d466f4fc364d13707b5f0689d6d759fafe554a2e8ab9d1f1fd378",
     "browser-startup-win7.patch": "74b4298720195649ba193f4ef6036526e0e68e0b192b4d98d05787f86f96cc82",
-    "reliability.patch": "470553d3364a7ca719f73a7273d7b5d135a145f47bccad58c1cfec60632d28aa",
-    "shared-job-test.patch": "5c6e8cb069d3eac7835529bf3c89ca64becb5939dd26b205a1786b3675615314"
+    "reliability.patch": "6fa54eb2ee0d41e4419ed037eac87c9707241c682f10fb6f90904b78239c01db",
+    "shared-job-test.patch": "5c6e8cb069d3eac7835529bf3c89ca64becb5939dd26b205a1786b3675615314",
+    "sandbox-policy-win7.patch": "3c0bb0e9ca0cf3b43e68b98530604b80f14f0132b28e448810766876bd3d6507",
+    "standing-instructions.patch": "27daa63b987d5a27d80ebfe647e384d41b8f8166ffe794b6bd616345784aa2f5"
   },
   "runtime": {
     "codex.exe": {
@@ -91,6 +93,8 @@
   },
   "csgclaw_extra_patches": [
     "reliability.patch",
+    "sandbox-policy-win7.patch",
+    "standing-instructions.patch",
     "test-stability.patch",
     "runtime-metadata-win7.patch",
     "manager-skills-win7.patch",
@@ -131,5 +135,5 @@
       "LICENSE.MPL-2.0": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
     }
   },
-  "reliability_commit": "28402b195be419571bd3cffa1c3eef402df9a715"
+  "reliability_commit": "51d2b67037d05dda961aa34abdb08a1264a12d25"
 }

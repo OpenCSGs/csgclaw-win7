@@ -9,7 +9,8 @@ The current CSGClaw baseline is upstream `main` at `9c6109fbd852b3873ff828abac1d
 HTTP OpenCSG login and its regression tests come directly from upstream PR #787; no duplicate compatibility patch is applied.
 Unrelated local work in the original CSGClaw checkout is excluded.
 
-The pending upstream reliability series through 28402b19 is applied by patches/reliability.patch.
+The pending upstream reliability series through `51d2b67037d05dda961aa34abdb08a1264a12d25` is applied by `patches/reliability.patch`.
+The Win7 workspace sandbox and the existing standing-instruction checks are independent patches, so regenerating the upstream delta cannot remove them.
 Keep this patch only until the corresponding changes land upstream.
 Verify the new thread and process lifetime behavior with the Win7 native tests before deployment.
 
@@ -27,8 +28,8 @@ Use Python 3.12 or newer and the existing supported Node 24/pnpm host tools.
 Prepare a disposable source tree before building.
 
 ```sh
-python3 compat/win7/prepare.py
 python3 compat/win7/prepare.py --codex
+python3 compat/win7/configure.py
 python3 compat/win7/build-backend.py --go /path/to/go-win7/bin/go --codex-bundle /path/to/verified/runtime
 ```
 

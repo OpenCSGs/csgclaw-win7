@@ -1,0 +1,191 @@
+--- a/internal/agentengine/agents/configuration.go
++++ b/internal/agentengine/agents/configuration.go
+@@ -313,8 +313,13 @@ func (s *Controller) applyUpdate(ctx context.Context, id string, req UpdateReque
+ 			s.mu.Unlock()
+ 			return Agent{}, fmt.Errorf("field_mask includes instructions but request is missing instructions")
+ 		}
+-		instructions := strings.TrimSpace(*req.Instructions)
+-		current.Instructions = instructions
++		if current.Instructions != strings.TrimSpace(*req.Instructions) {
++			if err := validateStandingInstructions(*req.Instructions); err != nil {
++				s.mu.Unlock()
++				return Agent{}, err
++			}
++		}
++		current.Instructions = strings.TrimSpace(*req.Instructions)
+ 	}
+ 	if updateRequested("image", req.Image != nil) {
+ 		if req.Image == nil {
+--- a/internal/agentengine/agents/controller.go
++++ b/internal/agentengine/agents/controller.go
+@@ -971,6 +972,11 @@ func appendLookupKey(keys []string, key string) []string {
+ }
+ 
+ func (s *Controller) CreateRecord(ctx context.Context, req CreateRequest) (Agent, error) {
++	if !req.Replace || len(req.FieldMask) == 0 || fieldMaskContains(req.FieldMask, "instructions") {
++		if err := validateStandingInstructions(req.Spec.Instructions); err != nil {
++			return Agent{}, err
++		}
++	}
+ 	if req.Replace && strings.TrimSpace(req.Spec.FromTemplate) != "" {
+ 		return Agent{}, fmt.Errorf("agent create --replace does not support from_template")
+ 	}
+@@ -2320,6 +2349,9 @@ func isRuntimeRunning(a Agent) bool {
+ }
+ 
+ func (s *Controller) CreateWorker(ctx context.Context, spec CreateAgentSpec) (Agent, error) {
++	if err := validateStandingInstructions(spec.Instructions); err != nil {
++		return Agent{}, err
++	}
+ 	return s.createWorker(ctx, spec, false)
+ }
+ 
+--- a/internal/agentengine/agents/controller_test.go
++++ b/internal/agentengine/agents/controller_test.go
+@@ -4909,6 +4893,17 @@ func TestCreateReplaceRequiresExistingAgent(t *testing.T) {
+ 	}
+ }
+ 
++func TestStandingInstructionsDoNotInheritTaskHypotheses(t *testing.T) {
++	for _, heading := range []string{"## Task Hypotheses", "## 任务假设", "**指定假设：**"} {
++		if !errors.Is(validateStandingInstructions("Review code.\n"+heading+"\nH1..."), ErrTaskInstructions) {
++			t.Fatalf("accepted %s", heading)
++		}
++	}
++	if err := validateStandingInstructions("Check task hypotheses.\n~~~markdown\n## Task Hypotheses\n~~~"); err != nil {
++		t.Fatal(err)
++	}
++}
++
+ func TestUpdateInstructionsPersistsToState(t *testing.T) {
+ 	statePath := filepath.Join(t.TempDir(), "agents.json")
+ 	svc, err := NewController(
+@@ -4941,7 +4936,11 @@ func TestUpdateInstructionsPersistsToState(t *testing.T) {
+ 	}
+ 	svc.mu.Unlock()
+ 
+-	nextInstructions := "## Task Hypotheses\n\nkeep responses short"
++	taskOnly := "## Task Hypotheses\n\nH1: inspect old session"
++	if _, err := svc.UpdateRecord(context.Background(), "u-alice", UpdateRequest{Instructions: &taskOnly}); !errors.Is(err, ErrTaskInstructions) {
++		t.Fatalf("persisted task-only instructions: %v", err)
++	}
++	nextInstructions := "## Role\n\nkeep responses short"
+ 	updated, err := svc.UpdateRecord(context.Background(), "u-alice", UpdateRequest{Instructions: &nextInstructions})
+ 	if err != nil {
+ 		t.Fatalf("Update() error = %v", err)
+--- a/internal/agentengine/agents/instructions_document.go
++++ b/internal/agentengine/agents/instructions_document.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	runtimeinstructions "csgclaw/internal/runtime/instructions"
++	"errors"
+ 	"fmt"
+ 	"os"
+ 	"path/filepath"
+@@ -12,6 +13,34 @@
+ type InstructionsDocument struct {
+ 	Instructions string `json:"instructions"`
+ 	Effective    string `json:"effective"`
++}
++
++var ErrTaskInstructions = errors.New("put task-specific hypotheses in the task description, not in standing agent instructions")
++
++// Recognize explicit task sections, leaving ordinary references to hypotheses
++// and code examples in reusable role instructions alone.
++func validateStandingInstructions(text string) error {
++	fence := ""
++	for line := range strings.Lines(text) {
++		line = strings.TrimSpace(line)
++		if fence != "" {
++			if strings.HasPrefix(line, fence) {
++				fence = ""
++			}
++			continue
++		}
++		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
++			fence = line[:3]
++			continue
++		}
++		heading := strings.TrimSpace(strings.TrimLeft(line, "#"))
++		heading = strings.Trim(heading, "*:： #")
++		switch strings.ToLower(heading) {
++		case "task hypotheses", "任务假设", "指定假设":
++			return ErrTaskInstructions
++		}
++	}
++	return nil
+ }
+ 
+ func (s *Controller) InstructionsDocument(id string) (InstructionsDocument, error) {
+@@ -34,6 +63,10 @@
+ }
+ 
+ func (s *Controller) UpdateEffectiveInstructions(ctx context.Context, id, effective string) (InstructionsDocument, error) {
++	instructions := runtimeinstructions.ExtractUserInstructionsFromAgentsDocument(effective)
++	if err := validateStandingInstructions(instructions); err != nil {
++		return InstructionsDocument{}, err
++	}
+ 	got, ok := s.Agent(id)
+ 	if !ok {
+ 		return InstructionsDocument{}, fmt.Errorf("agent %q not found", strings.TrimSpace(id))
+@@ -51,7 +84,6 @@
+ 	if err := os.WriteFile(layout.InstructionsPath, []byte(strings.TrimRight(effective, "\n")+"\n"), 0o644); err != nil {
+ 		return InstructionsDocument{}, fmt.Errorf("write effective agent instructions: %w", err)
+ 	}
+-	instructions := runtimeinstructions.ExtractUserInstructionsFromAgentsDocument(effective)
+ 	if _, err := s.UpdateRecord(ctx, id, UpdateRequest{Instructions: &instructions, FieldMask: []string{"instructions"}}); err != nil {
+ 		return InstructionsDocument{}, err
+ 	}
+--- a/internal/api/agent_instructions.go
++++ b/internal/api/agent_instructions.go
+@@ -5,6 +5,7 @@
+ 	agent "csgclaw/internal/agentengine/agents"
+ 	runtimeinstructions "csgclaw/internal/runtime/instructions"
+ 	"encoding/json"
++	"errors"
+ 	"net/http"
+ 	"strings"
+ )
+@@ -55,6 +56,10 @@
+ 			Spec: current.Spec, FieldMask: []string{"instructions"}, ResourceVersion: current.ResourceVersion,
+ 		})
+ 	}
++	if errors.Is(err, agent.ErrTaskInstructions) {
++		writeCodedAPIError(w, http.StatusBadRequest, "task_scoped_instructions", err.Error())
++		return
++	}
+ 	if err != nil {
+ 		http.Error(w, err.Error(), http.StatusBadRequest)
+ 		return
+--- a/internal/api/handler.go
++++ b/internal/api/handler.go
+@@ -1899,6 +1892,10 @@ func writeAgentOperationErrorWithBillingURL(w http.ResponseWriter, err error, de
+ 		writeCodedAPIError(w, http.StatusServiceUnavailable, driveworkspace.ErrMountUnavailable.Error(), err.Error())
+ 		return
+ 	}
++	if errors.Is(err, agent.ErrTaskInstructions) {
++		writeCodedAPIError(w, http.StatusBadRequest, "task_scoped_instructions", err.Error())
++		return
++	}
+ 	if errors.Is(err, im.ErrAgentIdentityDeleted) {
+ 		writeCodedAPIError(w, http.StatusConflict, "agent_identity_deleted", err.Error())
+ 		return
+--- a/web/packages/app/src/shared/i18n/messages.ts
++++ b/web/packages/app/src/shared/i18n/messages.ts
+@@ -4448,6 +4448,7 @@
+       forbidden: "当前账号没有执行此操作的权限，请联系管理员。",
+       context_length_exceeded: "本次内容超过模型容量，请拆分输入、检查模型设置或选择容量更大的模型。已有对话已保留。",
+       skills_recovery_required: "此智能体的技能恢复未完成，已暂停使用。请保留原目录，导出诊断。修复后可单独重试启动。",
++      task_scoped_instructions: "请将本次任务的假设写在任务描述中，常驻指令只保留可复用的角色要求。",
+       skill_records_invalid: "本地技能清单损坏。请重启 CSGClaw 以备份并恢复清单。",
+       context_compaction_unavailable: "当前无法手动压缩上下文，请刷新后重试。",
+       context_compaction_forbidden: "无法压缩此会话或成员的上下文。",
+@@ -9160,6 +9161,7 @@
+         "The input exceeds this model's context window. Split the input, check the model settings, or choose a larger model. Your history is preserved.",
+       skills_recovery_required:
+         "This agent is paused because skill recovery is incomplete. Keep its files, export diagnostics, then retry this agent after repair.",
++      task_scoped_instructions: "Put task hypotheses in the task description. Keep standing instructions reusable.",
+       skill_records_invalid: "Local skill records are damaged. Restart CSGClaw to back up and recover the index.",
+       context_compaction_unavailable: "Manual context compaction is unavailable. Refresh and try again.",
+       context_compaction_forbidden: "Context compaction is not available for this conversation or member.",

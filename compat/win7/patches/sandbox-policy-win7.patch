@@ -1,0 +1,94 @@
+--- a/internal/runtime/codex/runtime_config.go
++++ b/internal/runtime/codex/runtime_config.go
+@@ -128,7 +128,13 @@
+ 		b.WriteString(`web_search = "disabled"` + "\n")
+ 	} else {
+ 		b.WriteString(`approval_policy = "on-request"` + "\n")
+-		b.WriteString(`sandbox_mode = "danger-full-access"` + "\n")
++		// The Win7 package uses the restricted-token workspace policy. The
++		// Windows backend selection alone does not restrict a full-access turn.
++		if runtime.GOOS == "windows" {
++			b.WriteString(`sandbox_mode = "workspace-write"` + "\n")
++		} else {
++			b.WriteString(`sandbox_mode = "danger-full-access"` + "\n")
++		}
+ 	}
+ 	b.WriteString(csgclawSandboxEndMarker)
+ 	b.WriteString("\n")
+--- a/internal/runtime/codex/session_manager.go
++++ b/internal/runtime/codex/session_manager.go
+@@ -111,6 +111,12 @@
+ 	spec.Profile = spec.Profile.Normalized()
+ 	envMap := make(map[string]string)
+ 	if spec.ExecutionMode == ExecutionModeReadOnly {
++		// Native SQLite uses GetTempPath for statement journals. With neither
++		// TMP nor TEMP, Win7 falls back to the protected Windows directory.
++		// The runtime already owns this private writable state directory.
++		if stdruntime.GOOS == "windows" && spec.CodexHomeDir != "" {
++			envMap["TMP"], envMap["TEMP"] = spec.CodexHomeDir, spec.CodexHomeDir
++		}
+ 		for _, key := range []string{"LANG", "LC_ALL", "PATH", "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR"} {
+ 			if value := os.Getenv(key); value != "" {
+ 				envMap[key] = value
+--- a/internal/runtime/codex/runtime_test.go
++++ b/internal/runtime/codex/runtime_test.go
+@@ -1778,7 +1778,7 @@
+ 		t.Fatalf("runtime auth = %q, want existing runtime auth preserved", string(authRaw))
+ 	}
+ 	assertRuntimeConfigContains(t, filepath.Join(root, "agent-alice", ".codex", "home", configFileName),
+-		`sandbox_mode = "danger-full-access"`,
++		`sandbox_mode = "` + expectedStandardSandbox() + `"`,
+ 		`features.multi_agent = false`,
+ 		`features.default_mode_request_user_input = true`,
+ 		`features.memories = true`,
+@@ -2138,8 +2138,8 @@
+ 	if err := toml.Unmarshal(configRaw, &parsed); err != nil {
+ 		t.Fatalf("runtime config is invalid TOML: %v\n%s", err, configText)
+ 	}
+-	if got := parsed["sandbox_mode"]; got != "danger-full-access" {
+-		t.Fatalf("root sandbox_mode = %#v, want danger-full-access\n%s", got, configText)
++	if got := parsed["sandbox_mode"]; got != expectedStandardSandbox() {
++		t.Fatalf("root sandbox_mode = %#v, want %s\n%s", got, expectedStandardSandbox(), configText)
+ 	}
+ 	features, ok := parsed["features"].(map[string]any)
+ 	if !ok || features["multi_agent"] != false || features["default_mode_request_user_input"] != true {
+@@ -3033,8 +3033,10 @@
+ 			t.Fatalf("marker %q count = %d, want 1\n%s", marker, got, first)
+ 		}
+ 	}
++	if strings.Count(first, "sandbox_mode =") != 1 {
++		t.Fatalf("expected exactly one managed sandbox policy: %s", first)
++	}
+ 	for _, unwanted := range []string{
+-		`sandbox_mode = "workspace-write"`,
+ 		`sandbox_workspace_write`,
+ 		`model = "old-model"`,
+ 		`multi_agent = true`,
+@@ -3048,7 +3050,7 @@
+ 		}
+ 	}
+ 	for _, expected := range []string{
+-		`sandbox_mode = "danger-full-access"`,
++		`sandbox_mode = "` + expectedStandardSandbox() + `"`,
+ 		`default_mode_request_user_input = true`,
+ 		`memories = true`,
+ 		`generate_memories = true`,
+@@ -3084,10 +3086,17 @@
+ 	}
+ }
+ 
++func expectedStandardSandbox() string {
++	if stdruntime.GOOS == "windows" {
++		return "workspace-write"
++	}
++	return "danger-full-access"
++}
++
+ func TestBuildSandboxConfigBlockUsesUnelevatedWindowsSandbox(t *testing.T) {
+ 	config := buildSandboxConfigBlock(ExecutionModeStandard)
+ 	for _, want := range []string{
+-		`sandbox_mode = "danger-full-access"`,
++		`sandbox_mode = "` + expectedStandardSandbox() + `"`,
+ 	} {
+ 		if !strings.Contains(config, want) {
+ 			t.Fatalf("cross-platform sandbox config missing %q:\n%s", want, config)
