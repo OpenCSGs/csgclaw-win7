@@ -45,6 +45,32 @@ def replace(path, before, after):
     path.write_text(text.replace(before, after), encoding='utf-8', newline='\n')
 
 
+def configure_offline_messages(web):
+    version = json.loads((COMPAT / 'dshcli/package.json').read_text())['dependencies']['@deepseek-ai/dsh']
+    messages = web / 'src/shared/i18n/messages.ts'
+    # Match each complete catalog entry, leaving the online installer untouched.
+    for old, new in [
+        ('将为你安装 DeepSeek Harness（DSH）0.2.2-rc.5。', f'将从本机安装包启用 DeepSeek Harness（DSH）{version}。'),
+        ('一键安装 DeepSeek Harness 0.2.2-rc.5。', f'离线安装 DeepSeek Harness {version}。'),
+        ('安装 DeepSeek Harness（DSH）0.2.2-rc.5 后，即可继续创建智能体。', f'离线安装 DeepSeek Harness（DSH）{version} 后，即可继续创建智能体。'),
+        ('Installs DeepSeek Harness (DSH) 0.2.2-rc.5.', f'Installs the bundled DeepSeek Harness (DSH) {version}.'),
+        ('Install DeepSeek Harness 0.2.2-rc.5 with one click.', f'Install DeepSeek Harness {version} offline.'),
+        ('Install DeepSeek Harness (DSH) 0.2.2-rc.5 to continue creating the agent.', f'Install the bundled DeepSeek Harness (DSH) {version} to continue creating the agent.'),
+        ('正在检查 Node.js 和 npm', '正在检查本地安装包'),
+        ('Checking Node.js and npm', 'Checking the local package'),
+        ('正在下载并安装依赖', '正在解压离线依赖'),
+        ('Downloading and installing dependencies', 'Extracting bundled dependencies'),
+        ('已处理 {count} 个 npm 请求', '已解压 {count} 个文件'),
+        ('Processed {count} npm requests', 'Extracted {count} files'),
+        ('正在验证 DSH 版本', '正在验证 DSH 版本和图片处理功能'),
+        ('Verifying the DSH version', 'Checking DSH and image processing'),
+        ('DSH 依赖较多，首次安装通常需要 20–60 秒，请稍候。', '首次安装可能需要几分钟，无需联网。'),
+        ('DSH has many dependencies. The first installation usually takes 20–60 seconds; please wait.',
+         'The first installation may take several minutes. No internet connection is required.'),
+    ]:
+        replace(messages, '"' + old + '"', '"' + new + '"')
+
+
 def main():
     configure_http_trust(SOURCE)
     for overlay, destination in [('api', 'internal/api'), ('connectorcli', 'internal/connectorcli')]:
@@ -127,6 +153,7 @@ def main():
     replace(browser, 'contents.navigationHistory.getActiveIndex() > 0', 'contents.canGoBack()')
     replace(browser, 'contents.navigationHistory.getActiveIndex() + 1 <\n        contents.navigationHistory.length()', 'contents.canGoForward()')
     web = SOURCE / 'web/packages/app'
+    configure_offline_messages(web)
     configure_emoji_fonts(web)
     package = json.loads((web / 'package.json').read_text())
     package['devDependencies'].pop('@tailwindcss/vite')

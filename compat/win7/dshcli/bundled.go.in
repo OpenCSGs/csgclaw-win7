@@ -71,15 +71,16 @@ func (i Installer) activateBundledDSH(ctx context.Context, archive bundledDSHArc
 	if _, err := validateExecutable(launcher); err == nil {
 		return i.verifyBundledDSH(ctx, launcher, report)
 	}
-	reportProgress(report, InstallStageLinking, 0)
+	reportProgress(report, InstallStageInstalling, 0)
 	stage, err := os.MkdirTemp(installRoot, ".offline-")
 	if err != nil {
 		return Info{}, fmt.Errorf("%w: create bundled DSH staging directory: %v", ErrInstallFailed, err)
 	}
 	defer os.RemoveAll(stage)
-	if err := unpackBundledDSH(ctx, archive, stage); err != nil {
+	if err := unpackBundledDSH(ctx, archive, stage, report); err != nil {
 		return Info{}, fmt.Errorf("%w: extract bundled DSH: %v", ErrInstallFailed, err)
 	}
+	reportProgress(report, InstallStageLinking, 0)
 	info, err := i.verifyBundledDSH(ctx, filepath.Join(stage, "dsh.cmd"), report)
 	if err != nil {
 		return Info{}, err
@@ -105,10 +106,21 @@ func (i Installer) verifyBundledDSH(ctx context.Context, path string, report Pro
 	if err != nil {
 		return Info{}, fmt.Errorf("%w: %v", ErrVerificationFailed, err)
 	}
+	// --version does not initialize DSH's attachment loader. Resolve sharp
+	// from the packaged Node tree, never from the user's workspace.
+	const checkImage = `const sharp = require("node:module").createRequire(process.execPath)("sharp");
+sharp({create:{width:2,height:2,channels:3,background:"white"}})
+  .resize(1,1).png().toBuffer().then(data => sharp(data).metadata())
+  .then(({width,height}) => { if(width !== 1 || height !== 1) process.exitCode = 1; })
+  .catch(() => { process.exitCode = 1; });`
+	node := filepath.Join(filepath.Dir(path), "node.exe")
+	if _, err := i.run(ctx, node, "--eval", checkImage); err != nil {
+		return Info{}, fmt.Errorf("%w: bundled DSH cannot process image attachments: %v", ErrVerificationFailed, err)
+	}
 	return Info{Path: path, Version: version}, nil
 }
 
-func unpackBundledDSH(ctx context.Context, archive bundledDSHArchive, target string) error {
+func unpackBundledDSH(ctx context.Context, archive bundledDSHArchive, target string, report ProgressReporter) error {
 	file, err := os.Open(archive.path)
 	if err != nil {
 		return err
@@ -131,7 +143,10 @@ func unpackBundledDSH(ctx context.Context, archive bundledDSHArchive, target str
 		return err
 	}
 	defer root.Close()
-	for _, entry := range files.File {
+	// The packager sorts paths. Avoid repeating NTFS directory traversal
+	// for adjacent files, while retaining root-relative exclusive opens.
+	var lastDir string
+	for index, entry := range files.File {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -139,17 +154,23 @@ func unpackBundledDSH(ctx context.Context, archive bundledDSHArchive, target str
 		if !filepath.IsLocal(rel) || strings.ContainsAny(entry.Name, "\\:") || !entry.Mode().IsRegular() {
 			return fmt.Errorf("invalid bundled DSH file: %q", entry.Name)
 		}
+		if dir := filepath.Dir(rel); dir != lastDir {
+			if err := root.MkdirAll(dir, 0700); err != nil {
+				return err
+			}
+			lastDir = dir
+		}
 		if err := extractBundledDSHFile(root, rel, entry); err != nil {
 			return fmt.Errorf("extract %q: %w", entry.Name, err)
+		}
+		if count := index + 1; count%256 == 0 || count == len(files.File) {
+			reportProgress(report, InstallStageInstalling, count)
 		}
 	}
 	return nil
 }
 
 func extractBundledDSHFile(root *os.Root, name string, entry *zip.File) error {
-	if err := root.MkdirAll(filepath.Dir(name), 0o700); err != nil {
-		return err
-	}
 	input, err := entry.Open()
 	if err != nil {
 		return err

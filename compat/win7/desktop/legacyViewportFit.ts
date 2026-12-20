@@ -19,6 +19,12 @@ export function legacyViewportZoom(
   );
 }
 
+// The Windows caption buttons occupy 138 native pixels at every page zoom.
+// Reserve that space in CSS pixels, including the guide rendered in an iframe.
+export function windowControlsInset(zoom: number): number {
+  return Math.ceil(138 / zoom);
+}
+
 export function installLegacyViewportFit(window: BrowserWindow): void {
   const webContents = window.webContents;
   let generation = 0;
@@ -42,6 +48,9 @@ export function installLegacyViewportFit(window: BrowserWindow): void {
         return;
       const next = legacyViewportZoom(viewport.width, viewport.height, zoom);
       if (Math.abs(next - zoom) > 0.002) webContents.setZoomFactor(next);
+      await webContents.executeJavaScript(
+        `document.documentElement.style.setProperty("--desktop-window-controls-width", "${windowControlsInset(next)}px")`,
+      );
     } catch {
       // Navigation and shutdown can destroy a pending renderer context.
     }

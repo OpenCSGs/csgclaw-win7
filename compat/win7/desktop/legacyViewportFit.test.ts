@@ -6,6 +6,7 @@ import type { BrowserWindow } from "electron";
 import {
   installLegacyViewportFit,
   legacyViewportZoom,
+  windowControlsInset,
 } from "./legacyViewportFit";
 
 test("Win7 high-DPI work area retains the full composer and native titlebar layout", () => {
@@ -13,6 +14,15 @@ test("Win7 high-DPI work area retains the full composer and native titlebar layo
   assert.ok(800 / zoom >= 980);
   assert.ok(560 / zoom >= 680);
   assert.ok(zoom < 1);
+});
+test("guide controls clear the native caption buttons even at minimum zoom", () => {
+  for (const width of [480, 800, 980, 1280]) {
+    const zoom = legacyViewportZoom(width, 560, 1);
+    const inset = windowControlsInset(zoom);
+    assert.ok(inset * zoom >= 138);
+    assert.ok((inset - 1) * zoom < 138);
+  }
+  assert.equal(windowControlsInset(1), 138);
 });
 test("normal desktop sizes retain their original scale", () => {
   assert.equal(legacyViewportZoom(1440, 920, 1), 1);

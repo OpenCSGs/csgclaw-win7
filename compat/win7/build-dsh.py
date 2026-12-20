@@ -67,6 +67,16 @@ def build(output):
         subprocess.run([npm, 'ci', '--registry=https://registry.npmjs.org', '--os=win32', '--cpu=x64',
                         '--omit=dev', '--ignore-scripts', '--no-bin-links', '--no-audit', '--no-fund'],
                        cwd=stage, check=True)
+        # The native libvips DLL imports WaitOnAddress, unavailable on Win7.
+        # Use sharp's official WebAssembly backend, pinned as a direct dependency.
+        modules = stage / 'node_modules'
+        native = modules / '@img/sharp-win32-x64'
+        if native.exists():
+            shutil.rmtree(native)
+        sharp = json.loads((modules / 'sharp/package.json').read_text())['version']
+        wasm = json.loads((modules / '@img/sharp-wasm32/package.json').read_text())['version']
+        if sharp != wasm or not (modules / '@emnapi/runtime/package.json').is_file():
+            raise ValueError('Missing or incompatible Win7 sharp WebAssembly runtime')
         shutil.copy2(node / 'node.exe', stage / 'node.exe')
         shutil.copy2(node / 'LICENSE', stage / 'LICENSE.node')
         (stage / 'dsh.cmd').write_bytes(

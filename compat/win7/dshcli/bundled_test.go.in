@@ -20,17 +20,26 @@ func TestActivateBundledDSHVerifiesBeforeActivating(t *testing.T) {
 	archive := testBundledDSHArchive(t)
 	launcher := filepath.Join(archive.installDir(dir), "dsh.cmd")
 	var stages []string
-	report := func(p InstallProgress) { stages = append(stages, p.Stage) }
+	report := func(p InstallProgress) {
+		if p.Stage == InstallStageInstalling && p.ActivityCount > 0 {
+			stages = append(stages, fmt.Sprintf("files-%d", p.ActivityCount))
+			return
+		}
+		stages = append(stages, p.Stage)
+	}
 	startupFailure := errors.New("unsupported Node runtime")
 	installer := Installer{
 		Run: func(_ context.Context, executable string, args ...string) ([]byte, error) {
+			if filepath.Base(executable) == "node.exe" && len(args) == 2 && args[0] == "--eval" {
+				return nil, startupFailure
+			}
 			if filepath.Base(executable) != "dsh.cmd" || !reflect.DeepEqual(args, []string{"--version"}) {
 				t.Fatalf("unexpected command: %s %v", executable, args)
 			}
 			if _, err := os.Stat(executable); err != nil {
 				t.Fatalf("missing staged launcher: %v", err)
 			}
-			return []byte(DefaultVersion), startupFailure
+			return []byte(DefaultVersion), nil
 		},
 	}
 	if _, err := installer.activateBundledDSH(t.Context(), archive, dir, report); !errors.Is(err, ErrVerificationFailed) {
@@ -48,7 +57,7 @@ func TestActivateBundledDSHVerifiesBeforeActivating(t *testing.T) {
 	if _, err := os.Stat(launcher); err != nil {
 		t.Fatalf("verified launcher was not published: %v", err)
 	}
-	wantStages := []string{InstallStageLinking, InstallStageVerifying, InstallStageConfiguring}
+	wantStages := []string{InstallStageInstalling, "files-1", InstallStageLinking, InstallStageVerifying, InstallStageConfiguring}
 	if !reflect.DeepEqual(stages, wantStages) {
 		t.Fatalf("offline installation stages = %v, want %v", stages, wantStages)
 	}
@@ -59,7 +68,7 @@ func TestUnpackBundledDSHRejectsChangedArchive(t *testing.T) {
 	if err := os.WriteFile(archive.path, []byte("changed archive"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := unpackBundledDSH(t.Context(), archive, t.TempDir()); err == nil || err.Error() != "bundled DSH checksum mismatch" {
+	if err := unpackBundledDSH(t.Context(), archive, t.TempDir(), nil); err == nil || err.Error() != "bundled DSH checksum mismatch" {
 		t.Fatalf("unpack error = %v", err)
 	}
 }
@@ -123,6 +132,9 @@ func TestBundledDSHInstallsBeforeRegistryLookup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv(InstallRootEnv, home)
 	installer := Installer{GOOS: "windows", UserHomeDir: func() (string, error) { return home, nil }, HTTPClient: offlineRegistryGuard{t}, Run: func(_ context.Context, exe string, args ...string) ([]byte, error) {
+		if filepath.Base(exe) == "node.exe" && len(args) == 2 && args[0] == "--eval" {
+			return nil, nil
+		}
 		if filepath.Base(exe) != "dsh.cmd" || !reflect.DeepEqual(args, []string{"--version"}) {
 			t.Fatalf("unexpected executable: %s", exe)
 		}

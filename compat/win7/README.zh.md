@@ -10,6 +10,9 @@ Win7 安装包包含 Electron 桌面壳、Go 服务、Codex，以及可通过运
 构建机用 7-Zip 解包，并校验发行物和提取文件的 SHA-256。
 用户点击安装时，CSGClaw 先验证随包启动器，再为当前用户启用它；该过程无需 npm 或连接软件源。
 Node 补丁来源、版本和校验值见 `dshcli/node-source.json`。
+Win7 离线包使用 `dshcli/package.json` 锁定的 DSH 0.1.5-rc.3。
+图片处理使用与 sharp 同版本的官方 WebAssembly 包，避免加载依赖新版 Windows API 的 libvips DLL。
+启用前先验证 DSH 版本和 PNG 缩放，失败时保留原安装目录。
 
 ## 仓库结构
 
