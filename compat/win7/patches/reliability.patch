@@ -49997,7 +49997,7 @@ index a69c6eda..096f0599 100644
  	rt = newRuntime()
  	rt.SetAgentMCPRevisionSource(func(string) uint64 { return revision.Load() })
 diff --git a/internal/runtime/codex/appserver_client.go b/internal/runtime/codex/appserver_client.go
-index 15cbb999..ca38edb6 100644
+index 15cbb999..c01c0b19 100644
 --- a/internal/runtime/codex/appserver_client.go
 +++ b/internal/runtime/codex/appserver_client.go
 @@ -23,8 +23,9 @@ type appServerClient struct {
@@ -50153,7 +50153,7 @@ index 15cbb999..ca38edb6 100644
  	}
  	defer c.writeMu.Unlock()
  	c.mu.Lock()
-@@ -344,15 +398,194 @@ func (c *appServerClient) writeJSONLine(probeCtx context.Context, msg any, befor
+@@ -344,15 +398,209 @@ func (c *appServerClient) writeJSONLine(probeCtx context.Context, msg any, befor
  	for _, fn := range beforeWrite {
  		fn()
  	}
@@ -50258,12 +50258,9 @@ index 15cbb999..ca38edb6 100644
 +	}
 +}
 +
-+// writeFrameWithoutDeadline bounds a write on a pipe that cannot carry a
-+// deadline. The write runs on its own goroutine and the context decides. When the
-+// context fires we cannot tell how much of the frame reached the pipe, so the
-+// frame may be split: the session is closed instead of reused, which is also what
-+// releases the blocked write. Without that close the goroutine would stay wedged
-+// for the life of the process.
++// The caller holds writeMu. On Windows, the reader can receive a whole
++// frame before the writer returns. A canceled turn should not tear down the
++// other agents' transport if that write completes. Never extend a deadline.
 +func (c *appServerClient) writeFrameWithoutDeadline(ctx context.Context, data []byte) error {
 +	done := make(chan error, 1)
 +	go func() { done <- c.writeFrameOnce(data) }()
@@ -50271,10 +50268,28 @@ index 15cbb999..ca38edb6 100644
 +	case err := <-done:
 +		return err
 +	case <-ctx.Done():
-+		c.closeAllPending(fmt.Errorf("codex app-server stdin write failed: %w", ctx.Err()))
-+		c.closeStdin()
-+		return ctx.Err()
 +	}
++
++	// First prefer a completed write even if Done and the result raced.
++	select {
++	case err := <-done:
++		return err
++	default:
++	}
++	if deadline, ok := ctx.Deadline(); ok && ctx.Err() == context.Canceled {
++		const cancelWriteGrace = 100 * time.Millisecond
++		if wait := min(cancelWriteGrace, time.Until(deadline)); wait > 0 {
++			timer := time.NewTimer(wait)
++			defer timer.Stop()
++			select {
++			case err := <-done:
++				return err
++			case <-timer.C:
++			}
++		}
++	}
++	// The pipe may contain a partial frame. Closing it also releases the writer.
++	return c.failStream(ctx.Err())
 +}
 +
 +// closeStdin releases a writer blocked on a pipe we had to abandon. The session is
@@ -50353,7 +50368,7 @@ index 15cbb999..ca38edb6 100644
  func (c *appServerClient) writeProbe(ctx context.Context, data []byte) error {
  	if err := ctx.Err(); err != nil {
  		return err
-@@ -366,7 +599,19 @@ func (c *appServerClient) writeProbe(ctx context.Context, data []byte) error {
+@@ -366,7 +614,19 @@ func (c *appServerClient) writeProbe(ctx context.Context, data []byte) error {
  		return fmt.Errorf("codex app-server probe requires a deadline")
  	}
  	if err := writer.SetWriteDeadline(deadline); err != nil {
@@ -50374,7 +50389,7 @@ index 15cbb999..ca38edb6 100644
  	}
  	canceled := make(chan struct{})
  	stop := context.AfterFunc(ctx, func() {
-@@ -401,6 +646,18 @@ func (c *appServerClient) closeAllPending(err error) {
+@@ -401,6 +661,18 @@ func (c *appServerClient) closeAllPending(err error) {
  	}
  }
  
@@ -50394,10 +50409,10 @@ index 15cbb999..ca38edb6 100644
  	c.mu.Lock()
  	defer c.mu.Unlock()
 diff --git a/internal/runtime/codex/appserver_client_test.go b/internal/runtime/codex/appserver_client_test.go
-index 728d7b6f..e9b049bf 100644
+index 728d7b6f..c01014cb 100644
 --- a/internal/runtime/codex/appserver_client_test.go
 +++ b/internal/runtime/codex/appserver_client_test.go
-@@ -6,10 +6,13 @@ import (
+@@ -6,11 +6,15 @@ import (
  	"context"
  	"encoding/json"
  	"errors"
@@ -50409,9 +50424,11 @@ index 728d7b6f..e9b049bf 100644
  	"sync"
 +	"sync/atomic"
  	"testing"
++	"testing/synctest"
  	"time"
  
-@@ -413,6 +416,31 @@ func TestAppServerProbeSkipsNonPollableWriter(t *testing.T) {
+ 	"csgclaw/internal/diagnostics"
+@@ -413,6 +417,31 @@ func TestAppServerProbeSkipsNonPollableWriter(t *testing.T) {
  	}
  }
  
@@ -50443,7 +50460,7 @@ index 728d7b6f..e9b049bf 100644
  type probePipe struct {
  	net.Conn
  	started chan struct{}
-@@ -467,6 +495,16 @@ func (w *blockingWriter) unblock() {
+@@ -467,6 +496,16 @@ func (w *blockingWriter) unblock() {
  	w.releaseOnce.Do(func() { close(w.release) })
  }
  
@@ -50460,7 +50477,7 @@ index 728d7b6f..e9b049bf 100644
  func (w *lockedStringWriter) Write(p []byte) (int, error) {
  	w.mu.Lock()
  	defer w.mu.Unlock()
-@@ -504,3 +542,300 @@ func appServerPendingLen(client *appServerClient) int {
+@@ -504,3 +543,364 @@ func appServerPendingLen(client *appServerClient) int {
  	defer client.mu.Unlock()
  	return len(client.pending)
  }
@@ -50760,6 +50777,70 @@ index 728d7b6f..e9b049bf 100644
 +	case <-time.After(time.Second):
 +		t.Fatal("the stalled probe write was never released")
 +	}
++}
++
++func TestSharedCallerCanceledDuringSuccessfulWrite(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		writer := newBlockingWriter()
++		client := newAppServerClient(writer, nil)
++		thread := make(chan string, 1)
++		client.onAbandonedThread = func(id string) { thread <- id }
++		parent, stop := context.WithTimeout(t.Context(), time.Minute)
++		defer stop()
++		ctx, cancel := context.WithCancel(parent)
++		result := make(chan error, 1)
++		go func() { _, err := client.startupRequest(ctx, "thread/start", nil); result <- err }()
++		<-writer.started
++		// The peer has received the frame. Cancellation wins the race with the
++		// pipe returning to Go, before the reply reaches the read loop.
++		cancel()
++		synctest.Wait()
++		writer.unblock()
++		if err := <-result; !errors.Is(err, context.Canceled) {
++			t.Fatalf("start: %v", err)
++		}
++		if !client.openForTurns() {
++			t.Fatal("one canceled caller closed the shared transport")
++		}
++		client.handleResponse(appServerWireMessage{ID: json.RawMessage("1"), Result: json.RawMessage(`{"thread":{"id":"late"}}`)})
++		synctest.Wait()
++		select {
++		case id := <-thread:
++			if id != "late" {
++				t.Fatal("wrong thread")
++			}
++		default:
++			t.Fatal("no cleanup for the late reply")
++		}
++		if err := client.notify("initialized"); err != nil {
++			t.Fatal(err)
++		}
++	})
++}
++
++func TestCanceledStalledWriteStillClosesByDeadline(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		pipe := newStalledDeadlineRejectingPipe()
++		client := newAppServerClient(pipe, nil)
++		const limit = 15 * time.Millisecond
++		ctx, cancel := context.WithTimeout(t.Context(), limit)
++		started := time.Now()
++		done := make(chan error, 1)
++		go func() { done <- client.writeFrameWithoutDeadline(ctx, []byte("frame")) }()
++		<-pipe.started
++		cancel()
++		if err := <-done; !errors.Is(err, context.Canceled) {
++			t.Fatal(err)
++		}
++		if time.Since(started) > limit || client.openForTurns() {
++			t.Fatal("stalled pipe survived cancellation or exceeded its deadline")
++		}
++		select {
++		case <-pipe.closed:
++		default:
++			t.Fatal("writer still blocked")
++		}
++	})
 +}
 diff --git a/internal/runtime/codex/appserver_events.go b/internal/runtime/codex/appserver_events.go
 index bca9fe9c..0f102667 100644

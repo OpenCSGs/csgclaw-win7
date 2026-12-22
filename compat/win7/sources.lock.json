@@ -23,7 +23,7 @@
     "win7-tls.patch": "9a52c642ff440bfae5ef62602e9071e90accff7c8893ff796430d71137af3a62",
     "feishu-tls.patch": "421e72fb6e4d466f4fc364d13707b5f0689d6d759fafe554a2e8ab9d1f1fd378",
     "browser-startup-win7.patch": "74b4298720195649ba193f4ef6036526e0e68e0b192b4d98d05787f86f96cc82",
-    "reliability.patch": "09cfd84361f13c4ac362dbb208d5d659cc9e46ec86ef13dac7b7ca791050aef4",
+    "reliability.patch": "5e5b6701929ce695629642ae06f53aaba5ca7394b7c77ac00c39ce495ed44df4",
     "shared-job-test.patch": "5c6e8cb069d3eac7835529bf3c89ca64becb5939dd26b205a1786b3675615314",
     "sandbox-policy-win7.patch": "3c0bb0e9ca0cf3b43e68b98530604b80f14f0132b28e448810766876bd3d6507",
     "standing-instructions.patch": "326a405d45757f6d3683a190431b54f45999c7ffb15647a308e633e906242d66",
@@ -137,5 +137,5 @@
       "LICENSE.MPL-2.0": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
     }
   },
-  "reliability_commit": "e7446a781619e8ad0eb33be15464a78116b29bc2"
+  "reliability_commit": "6fbd4ac9a7924c823231055046796fae70dc288c"
 }

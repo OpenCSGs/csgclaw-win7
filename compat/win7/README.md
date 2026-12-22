@@ -9,7 +9,7 @@ The current CSGClaw baseline is upstream `main` at `9c6109fbd852b3873ff828abac1d
 HTTP OpenCSG login and its regression tests come directly from upstream PR #787; no duplicate compatibility patch is applied.
 Unrelated local work in the original CSGClaw checkout is excluded.
 
-The pending upstream reliability series through `e7446a781619e8ad0eb33be15464a78116b29bc2` is applied by `patches/reliability.patch`.
+The pending upstream reliability series through `6fbd4ac9a7924c823231055046796fae70dc288c` is applied by `patches/reliability.patch`.
 The Win7 workspace sandbox and the existing standing-instruction checks are independent patches, so regenerating the upstream delta cannot remove them.
 Keep this patch only until the corresponding changes land upstream.
 Verify the new thread and process lifetime behavior with the Win7 native tests before deployment.
