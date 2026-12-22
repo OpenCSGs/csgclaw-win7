@@ -16,17 +16,18 @@
     "previous-desktop-port.patch": "27e44e27c96fb8004eb7690286305d14002d037b167a947a33e6305463491c04",
     "test-stability.patch": "55abff5cd67c9715428b0578bd1da305e7f482a35781901528765283d5279f60",
     "runtime-metadata-win7.patch": "2577ccfe6be26fe0ec59a438c30627bd3f003a7544e3662d71af008419e0cc25",
-    "manager-skills-win7.patch": "daa498d0635d177e48d369729ab7b26ca8bf9a4b2dc7c510f0632a6334c88aa4",
+    "manager-skills-win7.patch": "54a2bbfe6fc66369229fa235e8c56aef2881d5d290b856b727080167b6ac20a8",
     "inherited-job.patch": "bfe4416dcd80d8830fcdaa2c89e37509a4717a26905b775af57ff19d127fc903",
     "windows-workflows.patch": "bd9fcbcbb04cdbe8da6b88e8ec9551cac95b13b5a4f4790bf1c09ec45b222508",
     "upstream-sync.patch": "551745a0b59605d407b4124ec2664f00e5f963d73189528685e7e28999fc8236",
     "win7-tls.patch": "9a52c642ff440bfae5ef62602e9071e90accff7c8893ff796430d71137af3a62",
     "feishu-tls.patch": "421e72fb6e4d466f4fc364d13707b5f0689d6d759fafe554a2e8ab9d1f1fd378",
     "browser-startup-win7.patch": "74b4298720195649ba193f4ef6036526e0e68e0b192b4d98d05787f86f96cc82",
-    "reliability.patch": "6fa54eb2ee0d41e4419ed037eac87c9707241c682f10fb6f90904b78239c01db",
+    "reliability.patch": "09cfd84361f13c4ac362dbb208d5d659cc9e46ec86ef13dac7b7ca791050aef4",
     "shared-job-test.patch": "5c6e8cb069d3eac7835529bf3c89ca64becb5939dd26b205a1786b3675615314",
     "sandbox-policy-win7.patch": "3c0bb0e9ca0cf3b43e68b98530604b80f14f0132b28e448810766876bd3d6507",
-    "standing-instructions.patch": "27daa63b987d5a27d80ebfe647e384d41b8f8166ffe794b6bd616345784aa2f5"
+    "standing-instructions.patch": "326a405d45757f6d3683a190431b54f45999c7ffb15647a308e633e906242d66",
+    "desktop-reliability-win7.patch": "c5fbb0640ca188f017d306dba64b5cdda3e829fa30baa7c643b8292e9786c08c"
   },
   "runtime": {
     "codex.exe": {
@@ -103,7 +104,8 @@
     "upstream-sync.patch",
     "win7-tls.patch",
     "browser-startup-win7.patch",
-    "shared-job-test.patch"
+    "shared-job-test.patch",
+    "desktop-reliability-win7.patch"
   ],
   "installer": {
     "compiler": "NSIS",
@@ -135,5 +137,5 @@
       "LICENSE.MPL-2.0": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
     }
   },
-  "reliability_commit": "51d2b67037d05dda961aa34abdb08a1264a12d25"
+  "reliability_commit": "e7446a781619e8ad0eb33be15464a78116b29bc2"
 }

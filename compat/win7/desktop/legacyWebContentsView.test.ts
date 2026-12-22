@@ -44,7 +44,11 @@ test("hidden browser tabs detach from the native window and release its input ar
   assert.deepEqual([...owner.children], [nativeView]);
   view.setVisible(false);
   assert.equal(owner.children.size, 0);
-  view.setBounds({ x: 200, y: 90, width: 420, height: 360 });
+  const lastBounds = { x: 200, y: 90, width: 420, height: 360 };
+  view.setBounds(lastBounds);
+  lastBounds.width = 0;
+  view.getBounds().height = 0;
+  assert.deepEqual(view.getBounds(), { x: 200, y: 90, width: 420, height: 360 });
   view.setVisible(true);
   assert.deepEqual(appliedBounds.at(-1), { x: 200, y: 90, width: 420, height: 360 });
   assert.equal(view.webContents, nativeView.webContents);

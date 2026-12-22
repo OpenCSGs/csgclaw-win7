@@ -13,6 +13,7 @@ export class DesktopUpdater {
   constructor(
     private readonly publishStatus: (status: DesktopUpdateStatus) => void,
     _beforeInstall: () => Promise<void>,
+    _notifyCleanupUnavailable: () => void,
     version = app.getVersion(),
   ) {
     this.status = {
@@ -44,7 +45,19 @@ export class DesktopUpdater {
     this.publishStatus(this.currentStatus());
   }
 
-  async installDownloadedUpdate(): Promise<void> {
+  onRendererReady(): void {
+    // Win7 uses NSIS, so there is no Squirrel cleanup to schedule.
+  }
+
+  async getUpdateStorage(): Promise<null> {
+    return null;
+  }
+
+  async cleanUpdateStorage(_kind: "versions" | "cache"): Promise<void> {
+    throw new Error(this.status.message);
+  }
+
+  async installDownloadedUpdate(_keepPrevious?: boolean): Promise<void> {
     throw new Error(this.status.message);
   }
 }

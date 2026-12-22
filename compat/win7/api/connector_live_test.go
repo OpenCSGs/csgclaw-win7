@@ -111,7 +111,12 @@ func TestWin7LiveMCPMarketplace(t *testing.T) {
 	t.Setenv("CSGHUB_API_BASE_URL", credentials.HubURL)
 	t.Cleanup(stubAuthStatus(func(*http.Request) (auth.Status, error) { return auth.Status{}, nil }))
 	previousToken := remoteMCPHubAccessToken
-	remoteMCPHubAccessToken = func() (string, error) { return credentials.AccessToken, nil }
+	remoteMCPHubAccessToken = func(_ *http.Request, baseURL string) (string, error) {
+		if baseURL != strings.TrimRight(credentials.HubURL, "/") {
+			return "", errors.New("MCP test credential belongs to a different site")
+		}
+		return credentials.AccessToken, nil
+	}
 	t.Cleanup(func() { remoteMCPHubAccessToken = previousToken })
 	handler := &Handler{serverNoAuth: true}
 	handler.SetConfigPath(filepath.Join(t.TempDir(), "config.toml"))

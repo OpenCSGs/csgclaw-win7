@@ -27,7 +27,7 @@ dist/win7/app/                      安装器输入目录，不作为独立分�
 ```
 
 当前业务源码同步到主仓库 `main` 的原始提交 `9c6109fbd852b3873ff828abac1d78124dfec4fa`（2026-12-14）。
-本分支额外通过 `reliability.patch` 引入主仓 `multi-agent-reliability` 至 `51d2b670` 的改动。
+本分支额外通过 `reliability.patch` 引入主仓 `multi-agent-reliability` 至 `e7446a78` 的改动。
 默认桌面构建版本为 `0.13.0-beta.4`，安装包中的日期和源码提交标识构建快照。
 HTTP 分站点登录直接继承上游 PR #787，已移除重复的 `http-opencsg-oauth.patch`。
 头像等待状态和取消、工作租约、进程清理等通用修复已由主仓库 PR #721、#722 合入，不在 Win7 补丁中重复维护。

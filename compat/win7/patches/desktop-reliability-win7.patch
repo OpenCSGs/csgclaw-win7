@@ -1,0 +1,52 @@
+--- a/desktop/src/preload/index.ts
++++ b/desktop/src/preload/index.ts
+@@ -2,7 +2,7 @@
+   DesktopBrowserRequest,
+   DesktopBrowserState,
+ } from "../shared/desktopBrowser.types";
+-import { contextBridge, ipcRenderer, webUtils } from "electron";
++import { contextBridge, ipcRenderer } from "electron";
+ import type {
+   DesktopBridge,
+   DesktopDriveDownload,
+@@ -43,7 +43,7 @@
+ } as const;
+ 
+ const bridge: DesktopBridge = Object.freeze({
+-  getFilePath: (file: File) => webUtils.getPathForFile(file),
++  getFilePath: (file: File) => file instanceof File ? file.path : "",
+   getWindowState: () => ipcRenderer.invoke(DesktopIPC.getWindowState),
+   onWindowState: (listener: (state: DesktopWindowState) => void) => {
+     const handler = (
+--- a/desktop/src/main/browserControlServer.ts
++++ b/desktop/src/main/browserControlServer.ts
+@@ -78,6 +78,8 @@
+ 
+ export class BrowserControlServer {
+   private server: Server | undefined;
++  // Node 16 has no Server.closeAllConnections. Track only this listener's sockets.
++  private readonly connections = new Set<import("node:net").Socket>();
+   private originValue = "";
+   private tokenValue = "";
+   private disposed = false;
+@@ -102,6 +104,10 @@
+     const server = createServer((request, response) => {
+       void this.handle(server, request, response);
+     });
++    server.on("connection", (socket) => {
++      this.connections.add(socket);
++      socket.once("close", () => this.connections.delete(socket));
++    });
+     await new Promise<void>((resolve, reject) => {
+       const onError = (error: Error) => reject(error);
+       server.once("error", onError);
+@@ -127,7 +133,8 @@
+   dispose(): void {
+     this.disposed = true;
+     this.server?.close();
+-    this.server?.closeAllConnections();
++    for (const socket of this.connections) socket.destroy();
++    this.connections.clear();
+     this.server = undefined;
+     // The token dies with the listener so a restarted sidecar cannot reuse it.
+     this.originValue = "";

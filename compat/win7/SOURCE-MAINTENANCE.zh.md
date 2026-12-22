@@ -229,11 +229,11 @@ Win7 源码、补丁、测试、依赖锁定及构建实现全部位于 `compat/
 标准执行使用 workspace-write 和 unelevated，禁止以关闭沙箱的方式解决工具运行错误。
 只读模式仅向运行时补充其已有私有目录作为临时目录，不向模型开放写工具。
 
-## 2026-12-20 共享进程分支同步
+## 共享进程分支同步
 
-业务基线保留在 `9c6109fb`，只在 `multi-agent-reliability` 应用至主仓 `51d2b67037d05dda961aa34abdb08a1264a12d25` 的差异。
-`9779ed80` 的会话操作依赖中间提交的排队和运行中引导功能。
-`51d2b670` 用同一条诊断记录内的采集序号区分时钟刻度相同的模型请求状态。
+业务基线保留在 `9c6109fb`，只在 `multi-agent-reliability` 应用至主仓 `e7446a781619e8ad0eb33be15464a78116b29bc2` 的差异。
+本次同步包含 PR #1157 的共享进程、会话恢复、排队、并发预算和技能清单修复提示，也包含所依赖的桌面浏览器和本地文件路径功能。
+同步时保留 Manager 的旧技能清理和 Win7 常驻指令校验，批量技能更新与单项预览使用相同的错误码。
 
 从主仓按 `git diff --binary <csgclaw.commit> <reliability_commit>` 生成 `reliability.patch`。
 将原有 Win7 工作区写入限制和只读临时目录设置单独保存在 `sandbox-policy-win7.patch`，将既有的常驻指令校验保存在 `standing-instructions.patch`。

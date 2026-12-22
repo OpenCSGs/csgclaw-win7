@@ -120,6 +120,17 @@ def main():
     config['compilerOptions'].update(target='ES2021', lib=['ES2021', 'DOM'])
     config['exclude'] = ['src/**/*.test.ts']
     (desktop / 'tsconfig.json').write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8', newline='\n')
+    # Keep the upstream Squirrel tests on their own updater implementation.
+    # Only the NSIS updater may ship. The test build excludes *.test.js from the package.
+    standard = desktop / 'src/main/squirrelUpdater.test.ts'
+    shutil.copy2(desktop / 'src/main/updater.ts', standard)
+    # The storage test supplies its own net.fetch in a Node VM. Electron 22 lacks it.
+    replace(standard, 'import { app, autoUpdater, net } from "electron";',
+            'import { app, autoUpdater, net as mockNet } from "electron";\n'
+            'const net = mockNet as typeof mockNet & { fetch: typeof fetch };')
+    storage_test = desktop / 'src/main/windowsUpdateStorage.test.ts'
+    replace(storage_test, 'from "./updater";', 'from "./squirrelUpdater.test";')
+    replace(storage_test, '"updater.js"', '"squirrelUpdater.test.js"')
     for name, target in [('updater.ts','src/main/updater.ts'),('updater.test.ts','src/main/updater.test.ts'),('tsconfig.test.json','tsconfig.test.json')]:
         shutil.copy2(COMPAT / 'desktop' / name, desktop / target)
     # Electron 22 exposes mediaTypes on the callback details directly.
