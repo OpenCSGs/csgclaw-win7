@@ -207,12 +207,13 @@ def kylin_codex_mirror(source, arch):
         raise ValueError('Invalid Codex CLI version')
     cpu = {'amd64': 'x86_64', 'arm64': 'aarch64'}[arch]
     name = f'codex-package_{version}_linux_{arch}.tar.gz'
+    official = f'codex-package-{cpu}-unknown-linux-musl.tar.gz'
+    # Earlier release tags pinned the mirror filename instead of the upstream archive.
     checksums = (scripts / 'codex-cli-checksums.txt').read_text().splitlines()
-    matches = [line.split()[0] for line in checksums if line.split()[1:] == [name]]
+    matches = [fields[0] for line in checksums if len(fields := line.split()) == 2 and fields[1] in (name, official)]
     if len(matches) != 1 or not re.fullmatch('[0-9a-f]{64}', matches[0]):
         raise ValueError('Missing or invalid Codex CLI checksum: ' + name)
-    url = (f'https://github.com/openai/codex/releases/download/rust-v{version}/'
-           f'codex-package-{cpu}-unknown-linux-musl.tar.gz')
+    url = f'https://github.com/openai/codex/releases/download/rust-v{version}/{official}'
     archive = download(url, matches[0], f'v{version}/{name}')
     return archive.parent.parent.as_uri()
 

@@ -76,15 +76,18 @@ class ReleaseCITest(unittest.TestCase):
         for arch, cpu in [('amd64', 'x86_64'), ('arm64', 'aarch64')]:
             name = f'codex-package_1.2.3_linux_{arch}.tar.gz'
             archive = self.root / 'downloads/v1.2.3' / name
-            pins.write_text('a' * 64 + '  ' + name + '\n')
-            with patch.object(ci, 'download', return_value=archive) as fetch:
-                self.assertEqual(ci.kylin_codex_mirror(self.root, arch), (self.root / 'downloads').as_uri())
-                fetch.assert_called_once_with(
-                    f'https://github.com/openai/codex/releases/download/rust-v1.2.3/codex-package-{cpu}-unknown-linux-musl.tar.gz',
-                    'a' * 64, 'v1.2.3/' + name)
-            pins.write_text('')
-            with self.assertRaisesRegex(ValueError, 'checksum'):
-                ci.kylin_codex_mirror(self.root, arch)
+            official = f'codex-package-{cpu}-unknown-linux-musl.tar.gz'
+            for filename in (name, official):
+                pins.write_text('a' * 64 + '  ' + filename + '\n')
+                with patch.object(ci, 'download', return_value=archive) as fetch:
+                    self.assertEqual(ci.kylin_codex_mirror(self.root, arch), (self.root / 'downloads').as_uri())
+                    fetch.assert_called_once_with(
+                        f'https://github.com/openai/codex/releases/download/rust-v1.2.3/{official}',
+                        'a' * 64, 'v1.2.3/' + name)
+            for invalid in ('', 'a' * 64 + '  ' + name + '\n' + 'b' * 64 + '  ' + official):
+                pins.write_text(invalid)
+                with self.assertRaisesRegex(ValueError, 'checksum'):
+                    ci.kylin_codex_mirror(self.root, arch)
 
     def test_versions_and_all_three_targets(self):
         for value in ['v0.10.1', 'v0.10.1-beta.1', '0.10.1-alpha.win7.3']:

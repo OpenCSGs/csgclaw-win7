@@ -40,15 +40,19 @@
  import type {
    DesktopBridge,
    DesktopDriveDownload,
-@@ -43,7 +43,7 @@
+@@ -45,10 +45,10 @@
  } as const;
 
  const bridge: DesktopBridge = Object.freeze({
 -  getFilePath: (file: File) => webUtils.getPathForFile(file),
 +  getFilePath: (file: File) => file.path || "",
-   getWindowState: () => ipcRenderer.invoke(DesktopIPC.getWindowState),
-   onWindowState: (listener: (state: DesktopWindowState) => void) => {
-     const handler = (
+   rememberDriveUpload: (file: File) =>
+     ipcRenderer.invoke(DesktopIPC.driveUploadSource, {
+-      action: "remember", path: webUtils.getPathForFile(file), size: file.size, modified: file.lastModified,
++      action: "remember", path: file.path || "", size: file.size, modified: file.lastModified,
+     }),
+   readDriveUpload: (id: string, offset: number) =>
+     ipcRenderer.invoke(DesktopIPC.driveUploadSource, { action: "read", id, offset }),
 --- a/desktop/src/main/nativeBrowser.ts
 +++ b/desktop/src/main/nativeBrowser.ts
 @@ -383,7 +383,7 @@
@@ -122,3 +126,100 @@
 
    const loaded = {
      exports: {} as { NativeBrowserManager: typeof NativeBrowserManager },
+--- a/desktop/src/main/windowManager.ts
++++ b/desktop/src/main/windowManager.ts
+@@ -99,7 +99,7 @@
+       const clearStartupHistory = (_event: Electron.Event, url: string) => {
+         if (!isAllowedInternalURL(url, this.allowedOrigin)) return;
+         webContents.off("did-navigate", clearStartupHistory);
+-        webContents.navigationHistory.clear();
++        webContents.clearHistory();
+       };
+       webContents.on("did-navigate", clearStartupHistory);
+       this.starting = false;
+--- a/desktop/src/main/windowManager.test.ts
++++ b/desktop/src/main/windowManager.test.ts
+@@ -15,9 +15,7 @@
+     readonly history: string[] = [];
+     readonly webContents = Object.assign(new EventEmitter(), {
+       setWindowOpenHandler() {},
+-      navigationHistory: {
+-        clear: () => this.history.splice(0, this.history.length - 1),
+-      },
++      clearHistory: () => this.history.splice(0, this.history.length - 1),
+     });
+     destroyed = false;
+     minimized = false;
+--- a/desktop/src/main/permissionPolicy.ts
++++ b/desktop/src/main/permissionPolicy.ts
+@@ -1,4 +1,7 @@
+-import type { FilesystemPermissionRequest, MediaAccessPermissionRequest, Session, WebContents } from "electron";
++import type { Session, WebContents } from "electron";
++
++// Electron 22 lacks the directory permission types. Missing fields still deny access.
++export type DirectoryFields = { filePath?: string; fileAccessType?: string; isDirectory?: boolean };
+
+ const allowedPermissions = new Set(["notifications", "clipboard-sanitized-write", "fullscreen"]);
+
+@@ -6,10 +9,10 @@
+   // Electron rechecks the directory handle with no frame after the native picker closes.
+   const selectedDirectories = new Map<string, WebContents>();
+   const owners = new WeakSet<WebContents>();
+-  session.setPermissionRequestHandler((webContents, permission, callback, details) => {
++  session.setPermissionRequestHandler((webContents, permission: string, callback, details) => {
+     const origin = safeOrigin(details.requestingUrl || webContents.getURL());
+     if (permission === "fileSystem") {
+-      const { fileAccessType, filePath, isDirectory, isMainFrame } = details as FilesystemPermissionRequest;
++      const { fileAccessType, filePath, isDirectory, isMainFrame } = details as typeof details & DirectoryFields;
+       if (origin === allowedOrigin && isMainFrame && isDirectory && fileAccessType === "readable" && filePath &&
+           safeOrigin(webContents.getURL()) === allowedOrigin) {
+         if (!owners.has(webContents)) {
+@@ -28,7 +31,7 @@
+       return;
+     }
+     if (permission === "media") {
+-      const { isMainFrame, mediaTypes } = details as MediaAccessPermissionRequest;
++      const { isMainFrame, mediaTypes } = details;
+       callback(origin === allowedOrigin && isMainFrame && mediaTypes?.length === 1 && mediaTypes[0] === "audio");
+       return;
+     }
+@@ -37,8 +40,9 @@
+   session.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+     const origin = safeOrigin(requestingOrigin);
+     if (permission === "fileSystem") {
+-      const owner = details.filePath && selectedDirectories.get(details.filePath);
+-      return origin === allowedOrigin && details.fileAccessType === "readable" && !!details.isDirectory &&
++      const { filePath, fileAccessType, isDirectory } = details as typeof details & DirectoryFields;
++      const owner = filePath && selectedDirectories.get(filePath);
++      return origin === allowedOrigin && fileAccessType === "readable" && !!isDirectory &&
+         !!owner && !owner.isDestroyed() && (!webContents || (webContents === owner && details.isMainFrame)) &&
+         safeOrigin(owner.getURL()) === allowedOrigin;
+     }
+--- a/desktop/src/main/permissionPolicy.test.ts
++++ b/desktop/src/main/permissionPolicy.test.ts
+@@ -2,7 +2,7 @@
+ import { EventEmitter } from "node:events";
+ import test from "node:test";
+ import type { Session, WebContents } from "electron";
+-import { installPermissionPolicy } from "./permissionPolicy";
++import { installPermissionPolicy, type DirectoryFields } from "./permissionPolicy";
+
+ test("restricts desktop permissions to the app origin and microphone to its main frame", () => {
+   const origin = "http://127.0.0.1:18080";
+@@ -28,8 +28,14 @@
+   assert.ok(checkHandler);
+
+   const webContents = Object.assign(new EventEmitter(), { getURL: () => origin, isDestroyed: () => false }) as WebContents;
+-  const request = requestHandler as RequestHandler;
+-  const check = checkHandler as CheckHandler;
++  const request = requestHandler as (
++    contents: WebContents, permission: string, callback: (granted: boolean) => void,
++    details: Parameters<RequestHandler>[3] & DirectoryFields,
++  ) => void;
++  const check = checkHandler as (
++    contents: WebContents | null, permission: string, origin: string,
++    details: Parameters<CheckHandler>[3] & DirectoryFields,
++  ) => boolean;
+   for (const [requestingOrigin, expected] of [
+     [origin, true],
+     [externalOrigin, false],

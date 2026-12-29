@@ -125,15 +125,13 @@ def main():
     (desktop / 'package.json').write_text(json.dumps(package, indent=2) + '\n', encoding='utf-8', newline='\n')
     replace(desktop / 'pnpm-workspace.yaml', 'allowBuilds:\n', 'allowBuilds:\n  electron: false\n')
     config = json.loads((desktop / 'tsconfig.json').read_text())
-    config['compilerOptions'].update(target='ES2021', lib=['ES2021', 'DOM'])
+    config['compilerOptions'].update(target='ES2021', lib=['ES2021', 'ES2022.Error', 'DOM'])
     config['exclude'] = ['src/**/*.test.ts']
     (desktop / 'tsconfig.json').write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8', newline='\n')
     for name, target in [('updater.ts','src/main/updater.ts'),('updater.test.ts','src/main/updater.test.ts'),('tsconfig.test.json','tsconfig.test.json')]:
         shutil.copy2(COMPAT / 'desktop' / name, desktop / target)
-    # Electron 22 already includes mediaTypes on the request handler's details.
-    policy = desktop / 'src/main/permissionPolicy.ts'
-    replace(policy, 'import type { MediaAccessPermissionRequest, Session }', 'import type { Session }')
-    replace(policy, 'details as MediaAccessPermissionRequest', 'details')
+    # Node 16 types expose process.arch without the NodeJS.Architecture alias.
+    replace(desktop / 'src/shared/windowsRootLauncherPackage.ts', 'arch: NodeJS.Architecture = process.arch', 'arch = process.arch')
     replace(desktop / 'src/main/sidecar/childEnvironment.ts', 'path.join(homeDirectory, ".docker", "bin")', 'path.posix.join(homeDirectory, ".docker", "bin")')
     replace(desktop / 'src/main/sidecar/childEnvironment.ts', 'path.join(homeDirectory, ".local", "bin")', 'path.posix.join(homeDirectory, ".local", "bin")')
     environment = desktop / 'src/main/sidecar/childEnvironment.ts'
