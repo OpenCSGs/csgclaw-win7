@@ -217,6 +217,19 @@ def kylin_codex_mirror(source, arch):
     return archive.parent.parent.as_uri()
 
 
+def install_kylin_launcher(stage):
+    launcher = COMPAT / 'kylin-launcher.sh'
+    # Recovery runs today's builder against the original tag's packaging inputs.
+    if COMPAT != SCRIPT_DIR and not launcher.exists():
+        return
+    entry = stage / 'usr/bin/opencsg-csgclaw-desktop'
+    if not entry.is_symlink() or entry.readlink() != Path('../lib/opencsg-csgclaw-desktop/CSGClaw'):
+        raise ValueError('Unexpected Kylin desktop launcher')
+    entry.unlink()
+    shutil.copyfile(launcher, entry)
+    entry.chmod(0o755)
+
+
 def stage_kylin(version, arch, env):
     source = CACHE / ('kylin-' + arch)
     export_source(source)
@@ -238,6 +251,7 @@ def stage_kylin(version, arch, env):
     update_config = json.loads((stage / 'usr/lib/opencsg-csgclaw-desktop/resources/desktop-update.json').read_text())
     if update_config != {'disabled': True, 'base_url': '', 'channels_base_url': ''}:
         raise ValueError('Kylin package must not use the ordinary desktop update feed')
+    install_kylin_launcher(stage)
     audit = audit_elf(stage, arch)
     name = f'csgclaw-desktop_v{version}_kylin-v10_{arch}.deb'
     # Kylin's dpkg 1.19 cannot read newer zstd-compressed control/data archives.
@@ -259,7 +273,7 @@ app=/usr/lib/opencsg-csgclaw-desktop
 "$app/resources/backend/csgclaw/bin/csgclaw" --version
 "$app/resources/backend/csgclaw/bin/codex" --version
 test -n "$(find "$app/resources/backend/csgclaw/codex-resources" -type f -name bwrap -perm /111 -print -quit)"
-timeout 30s xvfb-run -a "$app/CSGClaw" --no-sandbox --disable-gpu --user-data-dir=/tmp/desktop-smoke > /tmp/desktop.log 2>&1 &
+timeout 30s xvfb-run -a opencsg-csgclaw-desktop --no-sandbox --disable-gpu --user-data-dir=/tmp/desktop-smoke > /tmp/desktop.log 2>&1 &
 pid=$!
 sleep 12
 kill -0 "$pid" || { cat /tmp/desktop.log; exit 1; }

@@ -24,6 +24,50 @@ class ReleaseCITest(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
+    def kylin_entry(self):
+        entry = self.root / 'usr/bin/opencsg-csgclaw-desktop'
+        entry.parent.mkdir(parents=True)
+        app = self.root / 'usr/lib/opencsg-csgclaw-desktop/CSGClaw'
+        app.parent.mkdir(parents=True)
+        app.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        app.chmod(0o755)
+        entry.symlink_to('../lib/opencsg-csgclaw-desktop/CSGClaw')
+        return entry
+
+    def test_kylin_fcitx_uses_xwayland_only_when_available_and_not_overridden(self):
+        entry = self.kylin_entry()
+        ci.install_kylin_launcher(self.root)
+        self.assertFalse(entry.is_symlink())
+        env = {'XDG_SESSION_TYPE': 'wayland', 'DISPLAY': ':0', 'GTK_IM_MODULE': 'fcitx'}
+        args = ['--lang=zh-CN', 'file:///tmp/测试 文件']
+        for changes, switches, fallback in [
+            ({}, [], True),
+            ({'GTK_IM_MODULE': '', 'XMODIFIERS': '@im=fcitx'}, [], True),
+            ({'GTK_IM_MODULE': '', 'QT_IM_MODULE': 'fcitx'}, [], True),
+            ({'DISPLAY': ''}, [], False),
+            ({'XDG_SESSION_TYPE': 'x11'}, [], False),
+            ({'GTK_IM_MODULE': 'ibus', 'XMODIFIERS': '@im=fcitx'}, [], False),
+            ({'GTK_IM_MODULE': ''}, [], False),
+            ({}, ['--ozone-platform=wayland'], False),
+            ({}, ['--ozone-platform', 'x11'], False),
+            ({}, ['--', '--ozone-platform=wayland'], True),
+        ]:
+            with self.subTest(changes=changes, switches=switches):
+                actual = subprocess.check_output([entry, *args, *switches], env=env | changes, text=True)
+                expected = ['--ozone-platform=x11'] if fallback else []
+                self.assertEqual(actual.splitlines(), expected + args + switches)
+
+    def test_kylin_launcher_preserves_old_tags_and_rejects_layout_changes(self):
+        entry = self.kylin_entry()
+        with patch.object(ci, 'COMPAT', self.root / 'old-tag'):
+            ci.install_kylin_launcher(self.root)
+        self.assertTrue(entry.is_symlink())
+        entry.unlink()
+        entry.write_text('existing launcher')
+        with self.assertRaisesRegex(ValueError, 'Unexpected Kylin desktop launcher'):
+            ci.install_kylin_launcher(self.root)
+        self.assertEqual(entry.read_text(), 'existing launcher')
+
     def test_kylin_uses_tag_pins_and_upstream_linux_archives(self):
         scripts = self.root / 'scripts'
         scripts.mkdir()
