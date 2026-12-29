@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('win7_build_app', ROOT / 'compat/win7/build-app.py')
@@ -27,6 +28,25 @@ class BuildAppTest(unittest.TestCase):
     def test_missing_git_bash_fails_explicitly(self):
         with self.assertRaisesRegex(ValueError, 'Git for Windows Bash'):
             build.git_bash(ROOT / '.cache/no-git-installation/git.exe')
+
+    def test_beta8_recovery_is_scoped_to_two_tests_on_the_tagged_commit(self):
+        source = ROOT / '.cache/win7/csgclaw'
+        with patch.object(build.subprocess, 'check_output', return_value='a' * 40) as git:
+            build.prepare_release_tests(ROOT, source)
+            git.assert_called_once()
+        path = ROOT / 'compat/win7/patches/beta8-release-tests.patch'
+        files = [line[6:] for line in path.read_text().splitlines() if line.startswith('+++ b/')]
+        self.assertEqual(files, ['internal/api/computer_use_plan_test.go', 'internal/upgrade/platform_test.go'])
+        revision = '843ee80f728ec836d63c4ab95f6f6666ae545a0c'
+        with patch.dict('os.environ', GITHUB_SHA='b' * 40):
+            with patch.object(build.subprocess, 'check_output', side_effect=[revision, path.read_bytes()]):
+                with patch.object(build.subprocess, 'run') as run:
+                    build.prepare_release_tests(ROOT, source)
+                    self.assertEqual([call.args[0] for call in run.call_args_list],
+                                     [['git', 'apply', '--check', '-'], ['git', 'apply', '-']])
+            with patch.object(build.subprocess, 'check_output', side_effect=[revision, b'changed']):
+                with self.assertRaisesRegex(ValueError, 'Unexpected beta.8'):
+                    build.prepare_release_tests(ROOT, source)
 
     def test_web_validation_targets_win7_web_compatibility_and_typecheck(self):
         source = ROOT / '.cache/win7/csgclaw'

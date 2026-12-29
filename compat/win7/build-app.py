@@ -53,6 +53,22 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def prepare_release_tests(root, source):
+    # Only the original beta.8 snapshot needs these two fixture corrections.
+    revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+    if revision != '843ee80f728ec836d63c4ab95f6f6666ae545a0c':
+        return
+    # The recovery checkout is the original tag. Its runner commit has already
+    # been fetched by release.yml and owns the hash-pinned test-only diff.
+    patch = subprocess.check_output(
+        ['git', 'show', os.environ['GITHUB_SHA'] + ':compat/win7/patches/beta8-release-tests.patch'], cwd=root)
+    if hashlib.sha256(patch).hexdigest() != '51aadee11f76509657f2e8cd8505358df9ab4214be17b35ea7755993fddf166e':
+        raise ValueError('Unexpected beta.8 release test patch')
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(source.parent))
+    for flags in (['--check'], []):
+        subprocess.run(['git', 'apply', *flags, '-'], cwd=source, env=env, input=patch, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--go', type=Path, required=True, help='XTLS/go-win7 patched-1.27.2 executable')
@@ -109,6 +125,7 @@ def main():
         run(['cmd', '/c', source / 'scripts/build.cmd', 'build-web'], cwd=source, env=env)
     else:
         run(['make', 'build-web'], cwd=source, env=env)
+    prepare_release_tests(root, source)
     run([go, 'test', './...'], cwd=source, env=env)
     run([sys.executable, compat / 'build-backend.py', '--go', go, '--codex-bundle', args.codex_bundle.resolve(), '--skip-web'], cwd=root, env=env)
     run([node, compat / 'package-desktop.mjs'], cwd=root, env=env)

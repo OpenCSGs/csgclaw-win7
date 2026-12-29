@@ -1,0 +1,86 @@
+--- a/internal/api/computer_use_plan_test.go
++++ b/internal/api/computer_use_plan_test.go
+@@ -75,12 +75,20 @@
+ 	if result["matched"] != true {
+ 		t.Fatal(result)
+ 	}
+-	args = map[string]any{"room_id": room.ID, "action": "screenshot", "send_to_chat": false, "window_id": 42}
++	args = map[string]any{"room_id": room.ID, "action": "screenshot", "window_id": 42}
++	// The normalizer accepts a boolean, but the public tool schema excludes send_to_chat.
++	for _, send := range []bool{false, true} {
++		args["send_to_chat"] = send
++		if err := normalizeDesktopArgs(args); err != nil {
++			t.Fatalf("boolean send_to_chat was rejected during normalization: %v", err)
++		}
++		denyTaskTool(t, client, "computer_use", args)
++	}
++	delete(args, "send_to_chat")
+ 	var observed, after map[string]any
+ 	callTaskTool(t, client, "computer_use", args, &observed)
+-	args["send_to_chat"] = true
+-	if err := normalizeDesktopArgs(args); err != nil {
+-		t.Fatalf("explicit screenshot delivery was rejected: %v", err)
++	if observed["frame_revision"] == nil {
++		t.Fatal("screenshot did not return a frame revision")
+ 	}
+ 	args = map[string]any{"room_id": room.ID, "action": "key", "key": "down", "window_id": 42, "frame_revision": observed["frame_revision"]}
+ 	callTaskTool(t, client, "computer_use", args, &after)
+--- a/internal/upgrade/platform_test.go
++++ b/internal/upgrade/platform_test.go
+@@ -16,14 +16,14 @@
+
+ type codexPlatformTarget struct {
+ 	platformTarget
+-	DownloadOS   string
+-	DownloadArch string
+-	Binary       string
++	ReleaseTarget string
++	Binary        string
+ }
+
+ func TestReleasePlatformsHaveCodexDownloadMappings(t *testing.T) {
+ 	releasePlatforms := readReleasePlatforms(t)
+ 	codexPlatforms := readCodexPlatforms(t)
++	checksums := readPlatformMapFile(t, "codex-cli-checksums.txt")
+
+ 	for _, platform := range releasePlatforms {
+ 		key := platform.GOOS + "/" + platform.GOARCH
+@@ -31,8 +31,18 @@
+ 		if !ok {
+ 			t.Fatalf("release platform %s has no Codex CLI download mapping", key)
+ 		}
+-		if codex.DownloadOS == "" || codex.DownloadArch == "" || codex.Binary == "" {
++		if codex.ReleaseTarget == "" || codex.Binary == "" {
+ 			t.Fatalf("Codex CLI mapping for %s is incomplete: %#v", key, codex)
++		}
++		archive := "codex-package-" + codex.ReleaseTarget + ".tar.gz"
++		matches := 0
++		for _, line := range checksums {
++			if len(line.fields) == 2 && line.fields[1] == archive && len(line.fields[0]) == 64 {
++				matches++
++			}
++		}
++		if matches != 1 {
++			t.Fatalf("expected one checksum for %s (%s), got %d", key, archive, matches)
+ 		}
+ 		if platform.GOOS == "windows" && codex.Binary != "codex.exe" {
+ 			t.Fatalf("Codex CLI binary for %s = %q, want codex.exe", key, codex.Binary)
+@@ -97,14 +107,13 @@
+ 	lines := readPlatformMapFile(t, "codex-cli-platforms.txt")
+ 	platforms := make(map[string]codexPlatformTarget, len(lines))
+ 	for _, line := range lines {
+-		if len(line.fields) != 5 {
+-			t.Fatalf("Codex CLI platform map line %d has %d fields, want 5", line.number, len(line.fields))
++		if len(line.fields) != 4 {
++			t.Fatalf("Codex CLI platform map line %d has %d fields, want 4", line.number, len(line.fields))
+ 		}
+ 		platform := codexPlatformTarget{
+ 			platformTarget: platformTarget{GOOS: line.fields[0], GOARCH: line.fields[1]},
+-			DownloadOS:     line.fields[2],
+-			DownloadArch:   line.fields[3],
+-			Binary:         line.fields[4],
++			ReleaseTarget:  line.fields[2],
++			Binary:         line.fields[3],
+ 		}
+ 		key := platform.GOOS + "/" + platform.GOARCH
+ 		if _, exists := platforms[key]; exists {
